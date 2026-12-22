@@ -848,6 +848,93 @@ emit(3, "run.completed", {{"status": "completed", "usage": {{"input_tokens": 500
     drop(remove_tree_force(&root));
 }
 
+#[test]
+fn greedy_assignment_keeps_its_seed_during_a_concurrent_promotion() {
+    let root = make_temp_dir("pinned-greedy-seed");
+    let repo = stage_sample_repo(&root);
+    let mock = root.join("mock.py");
+    fs::write(
+        &mock,
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+
+root = pathlib.Path(__file__).parent
+work = pathlib.Path(sys.argv[sys.argv.index("-C") + 1])
+sys.stdin.read()
+
+# Hold leg 1 between assignment and staging until leg 2 has published its improvement.
+if work.parent.name == "stretch-hint-1":
+    state = root / "repo/.nanoclimb/state.json"
+    deadline = time.monotonic() + 20
+    while json.loads(state.read_text())["incumbent_score"] != 250:
+        if time.monotonic() > deadline:
+            sys.exit(1)
+        time.sleep(0.01)
+    (root / "promoted").touch()
+elif work.parent.name == "leg-0002":
+    solver = work / "solver.py"
+    solver.write_text(solver.read_text().replace("1000", "250"))
+elif work.parent.name == "leg-0001":
+    (root / "inherited.py").write_bytes((work / "solver.py").read_bytes())
+print(json.dumps({"type":"run.completed", "payload":{"status":"completed"}}))
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let out = Command::new(env!("CARGO_BIN_EXE_nanoclimb"))
+        .args([
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock.to_str().unwrap(),
+        ])
+        .args([
+            "--keep",
+            "solver.py",
+            "--eval",
+            "PYTHONPATH=. python3 tests/verify.py",
+        ])
+        .args([
+            "--min",
+            "--workers",
+            "2",
+            "--legs",
+            "2",
+            "--hint-first-leg",
+            "--no-referee",
+            "--no-apply",
+            "--yes",
+            "Minimize cycles",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        root.join("promoted").exists(),
+        "leg 2 did not promote during the hint"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("inherited.py")).unwrap(),
+        fs::read_to_string(repo.join("solver.py")).unwrap()
+    );
+    let state = read_status_json(&repo);
+    let legs = state["completed_legs"].as_array().unwrap();
+    let held = legs.iter().find(|leg| leg["leg"] == 1).unwrap();
+    assert_eq!(held["starting_score"], 1000.0);
+    assert_eq!(held["improved_island"], false);
+    assert_eq!(state["incumbent_score"], 250.0);
+    drop(remove_tree_force(&root));
+}
+
 fn read_status_json(repo: &Path) -> Value {
     let mut status_out = Vec::new();
     let mut status_err = Vec::new();

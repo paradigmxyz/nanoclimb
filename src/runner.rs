@@ -147,10 +147,44 @@ struct SharedPool {
     next_leg_number: u32,
     legs_launched: u32,
     inflight_workers: u32,
-    global_best_hash: u64,
+    global_seed: Arc<SeedDir>,
     active_legs: Vec<(u32, usize)>,
     checked_inflight_claims: HashSet<(u32, u64)>,
     verifying_inflight: u32,
+}
+
+// Only scratch directories are owned by the pool. A published snapshot stays
+// alive until every assignment using it has finished, even across promotions.
+enum SeedDir {
+    Snapshot(PathBuf),
+    Persistent(PathBuf),
+}
+
+impl SeedDir {
+    fn capture(dir: PathBuf, source: &Path, keep: &[String]) -> Result<Arc<Self>> {
+        remove_tree_force(&dir)?;
+        let snapshot = Self::Snapshot(dir);
+        overlay_keep_files(source, &snapshot, keep)?;
+        Ok(Arc::new(snapshot))
+    }
+}
+
+impl std::ops::Deref for SeedDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        match self {
+            Self::Snapshot(dir) | Self::Persistent(dir) => dir,
+        }
+    }
+}
+
+impl Drop for SeedDir {
+    fn drop(&mut self) {
+        if let Self::Snapshot(dir) = self {
+            drop(remove_tree_force(dir));
+        }
+    }
 }
 
 struct LegAssignment {
@@ -159,7 +193,7 @@ struct LegAssignment {
     target_leg_index: u32,
     slot_wave_1based: u32,
     starting_score: f64,
-    seed_dir: PathBuf,
+    seed_dir: Arc<SeedDir>,
     score_history_for_hint: Vec<f64>,
     consecutive_stalls: u32,
     plateau_threshold: u8,
@@ -210,7 +244,18 @@ pub(crate) fn run_research_loop(
     let worker_count = usize::try_from(opts.workers).unwrap_or(1);
     ensure_islands_initialized(opts, plan, state, worker_count, err_out)?;
 
-    let global_best_hash = hash_keep_files(&opts.state_dir.join("best"), &plan.keep).unwrap_or(0);
+    // The initial best/ can be overwritten by a sibling while a hint is running.
+    // Subsequent promotions already have a private, verified scratch directory.
+    let best_dir = opts.state_dir.join("best");
+    let global_seed = if opts.swarm_mode == SwarmMode::Greedy && worker_count > 1 {
+        SeedDir::capture(
+            opts.state_dir.join("scratch").join("initial-seed"),
+            &best_dir,
+            &plan.keep,
+        )?
+    } else {
+        Arc::new(SeedDir::Persistent(best_dir))
+    };
     let already_done = u32::try_from(state.completed_legs.len()).unwrap_or(0);
     let max_recorded = state
         .completed_legs
@@ -231,7 +276,7 @@ pub(crate) fn run_research_loop(
             next_leg_number: initial_next_leg,
             legs_launched: 0,
             inflight_workers: 0,
-            global_best_hash,
+            global_seed,
             active_legs: Vec::new(),
             checked_inflight_claims: HashSet::new(),
             verifying_inflight: 0,
@@ -617,7 +662,7 @@ fn acquire_next_leg(
 struct InflightCandidate {
     inflight_leg: u32,
     owner_slot: usize,
-    stage_dir: PathBuf,
+    stage_dir: Arc<SeedDir>,
 }
 
 fn collect_unchecked_inflight_breakthroughs(
@@ -648,16 +693,15 @@ fn collect_unchecked_inflight_breakthroughs(
         if !checkpoint_dir.is_dir() {
             continue;
         }
-        let stage_dir = opts.state_dir.join("scratch").join(format!(
-            "live-promote-stage-{inflight_leg:04}-slot{requester_slot}"
+        // Another improvement from the same leg may arrive while a previous
+        // claim is still pinned. Give each distinct claim its own directory.
+        let path = opts.state_dir.join("scratch").join(format!(
+            "live-promote-stage-{inflight_leg:04}-slot{requester_slot}-{:016x}",
+            claimed_score.to_bits()
         ));
-        drop(remove_tree_force(&stage_dir));
-        if fs::create_dir_all(&stage_dir).is_err()
-            || overlay_keep_files(&checkpoint_dir, &stage_dir, &plan.keep).is_err()
-        {
-            drop(remove_tree_force(&stage_dir));
+        let Ok(stage_dir) = SeedDir::capture(path, &checkpoint_dir, &plan.keep) else {
             continue;
-        }
+        };
         pool.checked_inflight_claims.insert(claim_key);
         staged.push(InflightCandidate {
             inflight_leg,
@@ -693,7 +737,6 @@ fn verify_and_promote_inflight_candidates(
         );
         drop(remove_tree_force(&verify_scratch));
         let Ok(verified) = eval_res else {
-            drop(remove_tree_force(&cand.stage_dir));
             continue;
         };
 
@@ -707,28 +750,19 @@ fn verify_and_promote_inflight_candidates(
                 .is_better(verified.score, guard.state.incumbent_score)
             {
                 let winner_hash = hash_keep_files(&cand.stage_dir, &plan.keep).unwrap_or(0);
-                if let Err(err) = promote_new_incumbent(opts, plan, &cand.stage_dir) {
-                    drop(remove_tree_force(&cand.stage_dir));
-                    return Err(err);
-                }
+                promote_new_incumbent(opts, plan, &cand.stage_dir)?;
                 guard.state.incumbent_score = verified.score;
                 guard.state.incumbent_leg = Some(cand.inflight_leg);
-                guard.global_best_hash = winner_hash;
+                guard.global_seed = Arc::clone(&cand.stage_dir);
                 guard.state.pool_consecutive_stalls = 0;
                 if let Some(owner_isl) = guard.state.islands.get_mut(cand.owner_slot) {
                     owner_isl.best_score = verified.score;
                     owner_isl.best_hash = winner_hash;
                 }
-                if let Err(err) =
-                    write_json_atomic(&opts.state_dir.join("state.json"), &guard.state)
-                {
-                    drop(remove_tree_force(&cand.stage_dir));
-                    return Err(err);
-                }
+                write_json_atomic(&opts.state_dir.join("state.json"), &guard.state)?;
                 promoted_score = Some(verified.score);
             }
         }
-        drop(remove_tree_force(&cand.stage_dir));
 
         if let Some(new_best) = promoted_score {
             let _lguard = log_lock
@@ -761,7 +795,6 @@ fn build_slot_assignment(
     opts: &RunOptions<'_>,
     pool: &SharedPool,
 ) -> LegAssignment {
-    let global_best_dir = opts.state_dir.join("best");
     let global_score = pool.state.incumbent_score;
     let island_id = pool.state.islands[slot_idx].island;
     let isl_best_dir = island_dir(opts.state_dir, island_id).join("best");
@@ -807,7 +840,7 @@ fn build_slot_assignment(
                 target_leg_index: target_leg_idx,
                 slot_wave_1based: slot_legs_done.saturating_add(1),
                 starting_score: global_score,
-                seed_dir: global_best_dir,
+                seed_dir: Arc::clone(&pool.global_seed),
                 score_history_for_hint: global_hist,
                 consecutive_stalls: wave_stalls,
                 plateau_threshold: threshold,
@@ -822,7 +855,7 @@ fn build_slot_assignment(
                 target_leg_index: isl.legs_completed,
                 slot_wave_1based: isl.legs_completed.saturating_add(1),
                 starting_score: isl.best_score,
-                seed_dir: isl_best_dir,
+                seed_dir: Arc::new(SeedDir::Persistent(isl_best_dir)),
                 score_history_for_hint: dedup_consecutive_scores(&isl.score_history),
                 consecutive_stalls: isl.consecutive_stalls,
                 plateau_threshold: threshold,
@@ -1101,7 +1134,8 @@ fn complete_assigned_leg(
     let mut newly_improved_global = false;
     let leg_best_score = executed.verified_best.as_ref().map(|(s, _, _)| *s);
 
-    if let Some((score, ref winner_dir, winner_hash)) = executed.verified_best {
+    if let Some((score, winner_dir, winner_hash)) = executed.verified_best {
+        let winner_dir = SeedDir::Snapshot(winner_dir);
         let beat_starting_seed = plan.direction.is_better(score, assignment.starting_score);
         let island_prev = guard.state.islands[slot_idx].best_score;
         let already_credited_island = (score - island_prev).abs() <= 1e-9
@@ -1115,7 +1149,7 @@ fn complete_assigned_leg(
             || already_credited_island
         {
             let isl_best_dir = island_dir(opts.state_dir, island_id).join("best");
-            overlay_keep_files(winner_dir, &isl_best_dir, &plan.keep)?;
+            overlay_keep_files(&winner_dir, &isl_best_dir, &plan.keep)?;
             guard.state.islands[slot_idx].best_score = score;
             guard.state.islands[slot_idx].best_hash = winner_hash;
             improved_island = true;
@@ -1123,13 +1157,13 @@ fn complete_assigned_leg(
         let already_credited_global = guard.state.incumbent_leg == Some(assignment.leg_number)
             && (score - guard.state.incumbent_score).abs() <= 1e-9;
         if plan.direction.is_better(score, guard.state.incumbent_score) {
-            promote_new_incumbent(opts, plan, winner_dir)?;
+            promote_new_incumbent(opts, plan, &winner_dir)?;
             guard.state.incumbent_score = score;
             guard.state.incumbent_leg = Some(assignment.leg_number);
-            guard.global_best_hash = winner_hash;
             newly_improved_global = true;
             improved_global = true;
             if opts.swarm_mode == SwarmMode::Greedy {
+                guard.global_seed = Arc::new(winner_dir);
                 guard.state.islands[slot_idx].best_score = score;
                 guard.state.islands[slot_idx].best_hash = winner_hash;
                 improved_island = true;
@@ -1140,7 +1174,6 @@ fn complete_assigned_leg(
                 improved_island = true;
             }
         }
-        drop(remove_tree_force(winner_dir));
     }
 
     if improved_island {

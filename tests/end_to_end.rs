@@ -1364,6 +1364,58 @@ emit(2, "run.completed", {"status": "completed", "cost_usd": 0.20})
 }
 
 #[test]
+#[cfg(unix)]
+fn greedy_can_start_a_second_leg_below_the_quarter_dollar_floor() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = make_temp_dir("small-leg-cap");
+    let repo = stage_sample_repo(&root);
+    let mock = root.join("mock-nc");
+    fs::write(
+        &mock,
+        r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"run.completed","payload":{"status":"completed","cost_usd":0.01}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_nanoclimb"))
+        .arg("--cd")
+        .arg(&repo)
+        .arg("--nc")
+        .arg(&mock)
+        .args([
+            "--keep",
+            "solver.py",
+            "--eval",
+            "PYTHONPATH=. python3 tests/verify.py",
+            "--min",
+            "--no-referee",
+            "--budget-usd",
+            "1",
+            "--leg-usd",
+            "0.10",
+            "--legs",
+            "2",
+            "--yes",
+            "Minimize cycles",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let state = read_status_json(&repo);
+    assert_eq!(
+        state["completed_legs"].as_array().unwrap().len(),
+        2,
+        "{stderr}"
+    );
+    drop(remove_tree_force(&root));
+}
+
+#[test]
 fn context_compaction_resumes_referee_heavy_stderr_never_deadlocks_and_midrun_budget_waits() {
     // 1. Context compaction (120K -> 20K -> 75K on a 1M window, interval=50K) must NOT silence
     //    token-driven referee checks, and >600 stderr chunks (~2.5MB) must NOT deadlock!

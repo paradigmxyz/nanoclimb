@@ -37,6 +37,11 @@ const MIN_NEW_LEG_NANO: u64 = 3_500_000_000; // $3.50 cap on minimum remaining b
 const ABS_MIN_NEW_LEG_NANO: u64 = 250_000_000; // $0.25 floor for low-cost models (e.g. gpt-6-sol / luna)
 
 const fn effective_min_new_leg_nano(per_leg_cap: NanoUsd) -> u64 {
+    // The minimum grant also bounds the rolling spend estimate from below.
+    // It cannot exceed the per-leg cap, even for very small budgets.
+    if per_leg_cap.nano() < ABS_MIN_NEW_LEG_NANO {
+        return per_leg_cap.nano();
+    }
     let fifth = per_leg_cap.nano() / 5;
     if fifth > MIN_NEW_LEG_NANO {
         MIN_NEW_LEG_NANO

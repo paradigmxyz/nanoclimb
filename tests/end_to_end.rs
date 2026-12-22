@@ -1544,6 +1544,47 @@ emit(3, "run.completed", {"status": "completed", "cost_usd": 15.0})
 }
 
 #[test]
+fn worker_eval_checkpoints_the_input_it_scored() {
+    let root = make_temp_dir("checkpoint-input");
+    fs::create_dir(root.join("base")).unwrap();
+    fs::create_dir(root.join("work")).unwrap();
+    let live = root.join("work/value");
+    fs::write(&live, "10\n").unwrap();
+
+    // Reproduce an edit during evaluation without racing a timer. Also mutate the
+    // evaluator's disposable copy so neither mutable tree can supply the checkpoint.
+    let spec = serde_json::json!({
+        "keep": ["value"],
+        "eval_command": r#"cat value && echo 90 > "$LIVE_FILE" && echo 80 > value"#,
+        "direction": "minimize",
+        "unit": "",
+        "timeout_secs": 5
+    });
+    fs::write(root.join("eval_spec.json"), spec.to_string()).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_nanoclimb"))
+        .args(["worker-eval", "--leg-root"])
+        .arg(&root)
+        .env("LIVE_FILE", &live)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let score: Value =
+        serde_json::from_slice(&fs::read(root.join("best_score.json")).unwrap()).unwrap();
+    assert_eq!(score["score"].as_f64(), Some(10.0));
+    assert_eq!(fs::read_to_string(live).unwrap(), "90\n");
+    assert_eq!(
+        fs::read_to_string(root.join("best_candidate/value")).unwrap(),
+        "10\n"
+    );
+    drop(remove_tree_force(&root));
+}
+
+#[test]
 fn worker_leg_root_hides_eval_spec_checkpoints_and_supports_ipc_overrides() {
     let root = make_temp_dir("host-eval-isolation");
     let repo = stage_sample_repo(&root);

@@ -399,35 +399,22 @@ fn execute_worker_eval_against_dirs(
     pool_logger: Option<&PoolEvalLogger>,
 ) -> Result<(String, String)> {
     let scratch_dir = checkpoint_root.join("verify_tmp");
-    let staged_override = if let Some(raw_cand) = candidate_override {
-        Some(stage_candidate_override(
-            raw_cand,
-            work_dir,
-            &scratch_dir,
-            &spec.keep,
-        )?)
-    } else {
-        None
-    };
-    let candidate_source = staged_override.as_deref().unwrap_or(work_dir);
-
-    let eval_res = evaluate_clean(
+    // A worker can keep editing during evaluation. Both the disposable evaluator
+    // tree and any checkpoint must come from the same host-owned input.
+    let candidate = stage_candidate(
+        candidate_override.unwrap_or(work_dir),
+        work_dir,
+        &scratch_dir,
+        &spec.keep,
+    )?;
+    let outcome = evaluate_clean(
         base_dir,
-        candidate_source,
+        &candidate.dir,
         &spec.keep,
         &spec.eval_command,
         &scratch_dir,
         spec.timeout_secs,
-    );
-    let outcome = match eval_res {
-        Ok(ok) => ok,
-        Err(err) => {
-            if let Some(ref stage) = staged_override {
-                drop(remove_tree_force(stage));
-            }
-            return Err(err);
-        }
-    };
+    )?;
     let stdout_txt = if outcome.output_tail.is_empty() {
         String::new()
     } else {
@@ -440,19 +427,14 @@ fn execute_worker_eval_against_dirs(
     };
     let improved = {
         let _lock = acquire_leg_checkpoint_lock(checkpoint_root);
-        let res = maybe_checkpoint_leg_best(checkpoint_root, candidate_source, spec, outcome.score);
-        if let Ok(imp) = res {
-            append_eval_event(checkpoint_root, spec, outcome.score, imp);
-            if let Some(pl) = pool_logger {
-                append_pool_eval_event(pl, spec, outcome.score, imp, outcome.duration_ms);
-            }
+        let improved =
+            maybe_checkpoint_leg_best(checkpoint_root, &candidate.dir, spec, outcome.score)?;
+        append_eval_event(checkpoint_root, spec, outcome.score, improved);
+        if let Some(pl) = pool_logger {
+            append_pool_eval_event(pl, spec, outcome.score, improved, outcome.duration_ms);
         }
-        res
+        improved
     };
-    if let Some(ref stage) = staged_override {
-        drop(remove_tree_force(stage));
-    }
-    let improved = improved?;
     let tag = if improved {
         " (new session best — checkpointed)"
     } else {
@@ -809,12 +791,22 @@ pub(crate) fn run_worker_eval_via_ipc(
         .map_err(|err| Error::io("write eval summary", Path::new("stderr"), err))
 }
 
-fn stage_candidate_override(
+struct StagedCandidate {
+    dir: PathBuf,
+}
+
+impl Drop for StagedCandidate {
+    fn drop(&mut self) {
+        drop(remove_tree_force(&self.dir));
+    }
+}
+
+fn stage_candidate(
     raw_cand: &Path,
     work_dir: &Path,
     scratch_dir: &Path,
     keep: &[String],
-) -> Result<PathBuf> {
+) -> Result<StagedCandidate> {
     let resolved = if raw_cand.is_absolute() {
         raw_cand.to_path_buf()
     } else {
@@ -825,17 +817,18 @@ fn stage_candidate_override(
     let meta = fs::metadata(&resolved)
         .map_err(|err| Error::io("inspect nanoclimb-eval candidate path", &resolved, err))?;
     let seq = VERIFY_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let stage_dir = scratch_dir.join(format!("cand-override-{}-{seq}", std::process::id()));
+    let stage_dir = scratch_dir.join(format!("candidate-{}-{seq}", std::process::id()));
     remove_tree_force(&stage_dir)?;
     fs::create_dir_all(&stage_dir)
         .map_err(|err| Error::io("create candidate stage dir", &stage_dir, err))?;
 
+    let candidate = StagedCandidate { dir: stage_dir };
+
     if meta.is_dir() {
-        overlay_keep_files(&resolved, &stage_dir, keep)?;
-        return Ok(stage_dir);
+        overlay_keep_files(&resolved, &candidate.dir, keep)?;
+        return Ok(candidate);
     }
     if !meta.is_file() {
-        drop(remove_tree_force(&stage_dir));
         return Err(Error::Usage(format!(
             "nanoclimb-eval candidate path must be a regular file or directory: {}",
             resolved.display()
@@ -843,18 +836,18 @@ fn stage_candidate_override(
     }
     if keep.len() == 1 {
         let rel = validate_keep_path(&keep[0])?;
-        let dst = stage_dir.join(&rel);
+        let dst = candidate.dir.join(&rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| Error::io("create candidate parent dir", parent, err))?;
         }
         fs::copy(&resolved, &dst)
             .map_err(|err| Error::io("stage single-file candidate", &dst, err))?;
-        return Ok(stage_dir);
+        return Ok(candidate);
     }
 
     // Multi-file submission: overlay `work_dir` first and replace the matching `keep` filename.
-    overlay_keep_files(work_dir, &stage_dir, keep)?;
+    overlay_keep_files(work_dir, &candidate.dir, keep)?;
     let cand_name = resolved.file_name();
     let matching: Vec<PathBuf> = keep
         .iter()
@@ -862,15 +855,14 @@ fn stage_candidate_override(
         .filter(|rel| rel.file_name() == cand_name)
         .collect();
     let [target_rel] = matching.as_slice() else {
-        drop(remove_tree_force(&stage_dir));
         return Err(Error::Usage(format!(
             "multi-file submission ({}) requires `nanoclimb-eval <dir>` or a file matching one keep basename",
             keep.join(", ")
         )));
     };
-    let dst = stage_dir.join(target_rel);
+    let dst = candidate.dir.join(target_rel);
     fs::copy(&resolved, &dst).map_err(|err| Error::io("stage matched keep file", &dst, err))?;
-    Ok(stage_dir)
+    Ok(candidate)
 }
 
 pub(crate) fn read_eval_events(leg_root: &Path) -> Vec<LoggedEvalEvent> {

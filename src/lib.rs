@@ -28,7 +28,7 @@ pub(crate) mod runner;
 pub(crate) mod setup;
 pub mod workspace;
 
-pub use cli::{dispatch, main_entry};
+pub use cli::{dispatch, main_entry, parse_duration_secs};
 pub use cost::NanoUsd;
 pub use error::{Error, Result};
 pub use plan::{Direction, HintTier, Plan, SwarmMode, select_hint_tier};

@@ -87,6 +87,7 @@ options:
       --hint-first-leg             generate a stretch target on leg 1 as well (useful when starting from pre-optimized seeds)
       --eval-timeout SECS          per-evaluation timeout in seconds (default: 300)
       --leg-timeout SECS           per-leg wall-clock safety limit in seconds (default: 7200)
+      --max-duration DUR           total wall-clock deadline across all legs (e.g. 12h, 30m, 1h30m, 3600)
       --no-apply                   do not copy new record submissions back into workspace
       --reinit                     re-initialize .nanoclimb/plan.json even if it already exists
   -y, --yes                        start optimization legs immediately after setup without prompting
@@ -370,6 +371,7 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "unit",
         "eval-timeout",
         "leg-timeout",
+        "max-duration",
     ]
 }
 
@@ -598,14 +600,20 @@ fn execute_legs(
         .map(|raw| parse_positive_usd("budget-usd", &raw))
         .transpose()?
         .or(plan.total_budget_usd);
+    let max_duration_secs = parsed
+        .one("max-duration")?
+        .map(|raw| parse_duration_secs(&raw))
+        .transpose()?;
+    let run_deadline = max_duration_secs
+        .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs(secs));
     let explicit_legs = parsed.parse_u32("legs")?;
     if explicit_legs == Some(0) {
         return Err(Error::Usage("--legs must be at least 1".to_owned()));
     }
-    let max_legs = match (explicit_legs, total_budget_cap) {
-        (Some(n), _) => Some(n),
-        (None, Some(_)) => None,
-        (None, None) => Some(DEFAULT_SOLO_LEGS.saturating_mul(workers)),
+    let max_legs = match (explicit_legs, total_budget_cap, max_duration_secs) {
+        (Some(n), _, _) => Some(n),
+        (None, Some(_), _) | (None, None, Some(_)) => None,
+        (None, None, None) => Some(DEFAULT_SOLO_LEGS.saturating_mul(workers)),
     };
     let base_plateau_threshold =
         parsed.parse_u8_range("plateau-threshold", default_base_threshold(), 100)?;
@@ -640,12 +648,77 @@ fn execute_legs(
             referee_wall_interval_secs,
             context_window_override,
             leg_timeout_secs,
+            run_deadline,
             apply_to_workspace: !parsed.flag("no-apply"),
         },
         plan,
         state,
         err_out,
     )
+}
+
+/// Parses a positive duration string such as `"12h"`, `"30m"`, `"1h30m"`, `"45s"`, or `"3600"`.
+///
+/// # Errors
+///
+/// Returns [`Error::Usage`] if `raw` is empty, zero, overflows, or contains invalid units.
+pub fn parse_duration_secs(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Usage("--max-duration must not be empty".to_owned()));
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = trimmed
+            .parse::<u64>()
+            .map_err(|err| Error::Usage(format!("--max-duration {raw:?}: {err}")))?;
+        if secs == 0 {
+            return Err(Error::Usage("--max-duration must be >= 1s".to_owned()));
+        }
+        return Ok(secs);
+    }
+    let mut total = 0_u64;
+    let mut num_buf = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+            continue;
+        }
+        if num_buf.is_empty() {
+            return Err(Error::Usage(format!(
+                "--max-duration {raw:?}: expected a number before {ch:?}"
+            )));
+        }
+        let val = num_buf
+            .parse::<u64>()
+            .map_err(|err| Error::Usage(format!("--max-duration {raw:?}: {err}")))?;
+        num_buf.clear();
+        let mult: u64 = match ch {
+            's' | 'S' => 1,
+            'm' | 'M' => 60,
+            'h' | 'H' => 3_600,
+            'd' | 'D' => 86_400,
+            _ => {
+                return Err(Error::Usage(format!(
+                    "--max-duration {raw:?}: unsupported unit {ch:?} (use s, m, h, d)"
+                )));
+            }
+        };
+        let part = val
+            .checked_mul(mult)
+            .ok_or_else(|| Error::Usage(format!("--max-duration {raw:?}: duration overflow")))?;
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| Error::Usage(format!("--max-duration {raw:?}: duration overflow")))?;
+    }
+    if !num_buf.is_empty() {
+        return Err(Error::Usage(format!(
+            "--max-duration {raw:?}: trailing digits {num_buf:?} without unit"
+        )));
+    }
+    if total == 0 {
+        return Err(Error::Usage("--max-duration must be >= 1s".to_owned()));
+    }
+    Ok(total)
 }
 
 fn parse_positive_usd(flag_name: &str, raw: &str) -> Result<NanoUsd> {

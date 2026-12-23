@@ -139,6 +139,7 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) referee_wall_interval_secs: u64,
     pub(crate) context_window_override: Option<u64>,
     pub(crate) leg_timeout_secs: u64,
+    pub(crate) run_deadline: Option<Instant>,
     pub(crate) apply_to_workspace: bool,
 }
 
@@ -483,6 +484,9 @@ fn acquire_next_leg(
     let worker_count_u64 = u64::from(opts.workers.max(1));
 
     loop {
+        if opts.run_deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Ok(None);
+        }
         if let Some(max_legs) = opts.max_legs
             && guard.legs_launched >= max_legs
         {
@@ -1388,11 +1392,24 @@ fn execute_single_leg_turn(
     let mut turns_executed: u32 = 0;
 
     let stop_reason = loop {
+        if opts.run_deadline.is_some_and(|dl| Instant::now() >= dl) {
+            break "deadline_reached";
+        }
         let elapsed_wall = leg_started.elapsed().as_secs();
         if elapsed_wall >= opts.leg_timeout_secs {
             break "timeout";
         }
-        let remaining_timeout_secs = opts.leg_timeout_secs.saturating_sub(elapsed_wall).max(1);
+        let mut remaining_timeout_secs = opts.leg_timeout_secs.saturating_sub(elapsed_wall).max(1);
+        if let Some(dl) = opts.run_deadline {
+            let run_left = u64::try_from(
+                dl.saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .div_ceil(1_000),
+            )
+            .unwrap_or(u64::MAX)
+            .max(1);
+            remaining_timeout_secs = remaining_timeout_secs.min(run_left);
+        }
         ref_state.turn_time_offset_secs = leg_started
             .elapsed()
             .as_secs_f64()
@@ -1482,6 +1499,9 @@ fn execute_single_leg_turn(
         if outcome.stop_reason == StopReason::TimedOut
             || leg_started.elapsed().as_secs() >= opts.leg_timeout_secs
         {
+            if opts.run_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                break "deadline_reached";
+            }
             break "timeout";
         }
         if outcome.exit_code == Some(DRAIN_EXIT_CODE) {

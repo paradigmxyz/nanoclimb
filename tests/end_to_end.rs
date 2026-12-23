@@ -37,6 +37,9 @@ fn target_policy_multi_tier_hints_and_mechanical_stall_headroom() {
         goal: "Minimize VLIW kernel cycles".to_owned(),
         keep: vec!["perf_takehome.py".to_owned()],
         eval_command: "python3 eval.py".to_owned(),
+        pre_check_command: None,
+        gate_command: None,
+        promote_margin_pct: None,
         direction: Direction::Minimize,
         unit: "cycles".to_owned(),
         baseline_score: 147_734.0,
@@ -183,6 +186,9 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
         goal: "Minimize VLIW cycles".to_owned(),
         keep: vec!["perf_takehome.py".to_owned()],
         eval_command: "python3 eval.py".to_owned(),
+        pre_check_command: None,
+        gate_command: None,
+        promote_margin_pct: None,
         direction: Direction::Minimize,
         unit: "cycles".to_owned(),
         baseline_score: 147_734.0,
@@ -2211,6 +2217,165 @@ emit(seq + 1, "run.completed", {"status":"completed","cost_usd":5.0})
     assert_eq!(legs[1]["starting_score"].as_f64(), Some(92.0));
     assert_eq!(legs[1]["leg_best_score"].as_f64(), Some(78.0));
     assert_eq!(legs[1]["turns"].as_u64(), Some(1));
+
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn promote_margin_checks_maximize_minimize_and_negative_scores() {
+    assert!(Direction::Maximize.clears_promote_margin(104.0, 100.0, Some(3.0)));
+    assert!(!Direction::Maximize.clears_promote_margin(102.0, 100.0, Some(3.0)));
+    assert!(Direction::Minimize.clears_promote_margin(96.0, 100.0, Some(3.0)));
+    assert!(!Direction::Minimize.clears_promote_margin(98.0, 100.0, Some(3.0)));
+    assert!(Direction::Maximize.clears_promote_margin(-95.0, -100.0, Some(3.0)));
+    assert!(!Direction::Maximize.clears_promote_margin(-98.0, -100.0, Some(3.0)));
+    assert!(Direction::Maximize.clears_promote_margin(100.5, 100.0, None));
+}
+
+#[test]
+fn pre_check_aborts_before_eval_and_gate_caches_by_keep_hash() {
+    let root = make_temp_dir("hooks-gate");
+    let repo = root.join("repo");
+    let eval_hits = root.join("eval_hits");
+    let gate_hits = root.join("gate_hits");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("solver.py"), "SCORE = 100\n").unwrap();
+
+    let pre_cmd = "python3 -c 'import pathlib, sys; sys.exit(1 if \"FORBIDDEN\" in pathlib.Path(\"solver.py\").read_text() else 0)'";
+    let eval_cmd = format!(
+        "echo x >> '{}' && python3 -c 'import solver; print(\"NANOCLIMB_SCORE=\" + str(solver.SCORE))'",
+        eval_hits.display()
+    );
+    let gate_cmd = format!(
+        "echo x >> '{}' && python3 -c 'import pathlib, sys; sys.exit(1 if \"FAIL_GATE\" in pathlib.Path(\"solver.py\").read_text() else 0)'",
+        gate_hits.display()
+    );
+
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let init = Command::new(bin)
+        .args([
+            "init",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            &eval_cmd,
+            "--pre-check",
+            pre_cmd,
+            "--gate",
+            &gate_cmd,
+            "--promote-margin",
+            "5",
+            "--max",
+            "Maximize solver.SCORE",
+        ])
+        .output()
+        .expect("init");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // 1. Pre-check failure must abort BEFORE eval_cmd runs.
+    let before_eval_hits = fs::read_to_string(&eval_hits).unwrap().lines().count();
+    fs::write(repo.join("solver.py"), "SCORE = 500 # FORBIDDEN\n").unwrap();
+    let bad_eval = Command::new(bin)
+        .args(["eval", "--cd", repo.to_str().unwrap()])
+        .output()
+        .expect("eval precheck fail");
+    assert!(!bad_eval.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_eval.stderr).contains("pre-check failed"),
+        "{}",
+        String::from_utf8_lossy(&bad_eval.stderr)
+    );
+    let after_eval_hits = fs::read_to_string(&eval_hits).unwrap().lines().count();
+    assert_eq!(
+        before_eval_hits, after_eval_hits,
+        "eval must not run when pre-check fails"
+    );
+    fs::write(repo.join("solver.py"), "SCORE = 100\n").unwrap();
+
+    // 2. Leg 1 scores 102 (< 5% margin): must NOT promote and must NOT run gate.
+    //    Leg 2 scores 200 with FAIL_GATE: clears margin, runs gate, gate rejects (stays 100).
+    //    Leg 3 scores 200 clean: clears margin, runs gate once, promotes to 200.
+    //    Leg 4 submits identical 200 clean: cached gate hash exists.
+    let counter_file = root.join("leg_turn_count");
+    let fake_nc = root.join("fake_nc_hooks.sh");
+    fs::write(
+        &fake_nc,
+        format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             WORKDIR=.\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"-C\" ]; then WORKDIR=\"$2\"; shift 2; else shift; fi\n\
+             done\n\
+             cd \"$WORKDIR\"\n\
+             cat >/dev/null\n\
+             if [ -z \"${{NC_WORKER_SLOT:-}}\" ]; then\n\
+               printf '{{\"protocol_version\":1,\"request_id\":\"r\",\"seq\":1,\"type\":\"run.completed\",\"payload\":{{\"status\":\"completed\",\"cost_usd\":0.0,\"cost_status\":\"reported_by_provider\"}}}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             N=0\n\
+             [ -f '{cf}' ] && N=$(cat '{cf}')\n\
+             N=$((N + 1))\n\
+             echo \"$N\" > '{cf}'\n\
+             if [ \"$N\" -eq 1 ]; then\n\
+               echo 'SCORE = 102' > solver.py\n\
+             elif [ \"$N\" -eq 2 ]; then\n\
+               echo 'SCORE = 200 # FAIL_GATE' > solver.py\n\
+             else\n\
+               echo 'SCORE = 200' > solver.py\n\
+             fi\n\
+             nanoclimb-eval >/dev/null 2>&1 || true\n\
+             printf '{{\"protocol_version\":1,\"request_id\":\"r\",\"seq\":1,\"type\":\"run.completed\",\"payload\":{{\"status\":\"completed\",\"cost_usd\":0.01,\"cost_status\":\"reported_by_provider\"}}}}\\n'\n",
+            cf = counter_file.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&fake_nc, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let run = Command::new(bin)
+        .args([
+            "run",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            fake_nc.to_str().unwrap(),
+            "--no-referee",
+            "--legs",
+            "3",
+        ])
+        .output()
+        .expect("run hooks test");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let st = read_status_json(&repo);
+    assert_eq!(st["incumbent_score"].as_f64(), Some(200.0));
+    let legs = st["completed_legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 3);
+    assert_eq!(legs[0]["improved_incumbent"].as_bool(), Some(false));
+    assert_eq!(legs[1]["improved_incumbent"].as_bool(), Some(false));
+    assert_eq!(legs[2]["improved_incumbent"].as_bool(), Some(true));
+    // Gate ran exactly twice: once for leg 2 (failed) and once for leg 3 (passed & cached).
+    let total_gate_runs = fs::read_to_string(&gate_hits).unwrap().lines().count();
+    assert_eq!(total_gate_runs, 2);
+
+    // Re-running gate on the cached winning hash should hit cache (no 3rd invocation).
+    let cache_dir = repo.join(".nanoclimb/gate-cache");
+    let cache_entries: Vec<_> = fs::read_dir(&cache_dir).unwrap().flatten().collect();
+    assert_eq!(cache_entries.len(), 1);
 
     drop(remove_tree_force(&root));
 }

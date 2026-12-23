@@ -12,7 +12,7 @@ use crate::{
     agent::resolve_nanocode_binary,
     cost::NanoUsd,
     error::{Error, Result},
-    eval::{evaluate_clean, run_worker_eval, run_worker_eval_via_ipc},
+    eval::{EvalCommands, evaluate_clean, run_worker_eval, run_worker_eval_via_ipc},
     plan::{Direction, Plan, SwarmMode, TargetChoice, format_score},
     referee::{DEFAULT_REFEREE_THINKING, DEFAULT_REFEREE_WALL_INTERVAL_SECS},
     runner::{
@@ -82,6 +82,9 @@ options:
       --no-referee                 disable live Two-Gate referee checks (run fixed --leg-usd legs)
       --keep PATH                  fix submission file path (repeatable; skips Setup Agent when combined with --eval & --min/--max)
       --eval CMD                   fix read-only evaluator command
+      --pre-check CMD              fast check command run inside verify_dir before --eval (non-zero fails fast)
+      --gate CMD                   verification gate run only when a candidate beats incumbent by --promote-margin (cached by keep hash)
+      --promote-margin PCT         minimum % improvement over incumbent required to promote (e.g. 3 for 3%)
       --direction DIR              fix minimize or maximize (also --min or --max)
       --unit NAME                  metric unit label (e.g., cycles, avgEdge)
       --hint-first-leg             generate a stretch target on leg 1 as well (useful when starting from pre-optimized seeds)
@@ -366,6 +369,9 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "context-window",
         "keep",
         "eval",
+        "pre-check",
+        "gate",
+        "promote-margin",
         "direction",
         "unit",
         "eval-timeout",
@@ -453,6 +459,9 @@ fn cmd_run(parsed: &ParsedArgs, err_out: &mut dyn Write) -> Result<()> {
             plan_changed = true;
         }
     }
+    if apply_hook_overrides(parsed, &mut plan)? {
+        plan_changed = true;
+    }
     if plan_changed {
         plan.validate()?;
         write_json_atomic(&state_dir.join("plan.json"), &plan)?;
@@ -495,6 +504,9 @@ fn cmd_auto(
             plan_changed = true;
         }
     }
+    if apply_hook_overrides(parsed, &mut plan)? {
+        plan_changed = true;
+    }
     if plan_changed {
         plan.validate()?;
         write_json_atomic(&state_dir.join("plan.json"), &plan)?;
@@ -519,6 +531,9 @@ fn execute_setup(
     let extra_nc_args = parsed.collect_nc_args()?;
     let keep_override = parsed.many("keep");
     let eval_override = parsed.one("eval")?;
+    let pre_check_override = parsed.one("pre-check")?;
+    let gate_override = parsed.one("gate")?;
+    let promote_margin_pct = parse_promote_margin(parsed)?;
     let direction_override = parsed.direction_override()?;
     let unit_override = parsed.one("unit")?;
     let hint_first_override = parsed.flag("hint-first-leg").then_some(true);
@@ -545,6 +560,9 @@ fn execute_setup(
             goal: goal_opt,
             keep_override: &keep_override,
             eval_override: eval_override.as_deref(),
+            pre_check_override: pre_check_override.as_deref(),
+            gate_override: gate_override.as_deref(),
+            promote_margin_pct,
             direction_override,
             unit_override: unit_override.as_deref(),
             hint_first_leg_override: hint_first_override,
@@ -648,6 +666,49 @@ fn execute_legs(
     )
 }
 
+fn parse_promote_margin(parsed: &ParsedArgs) -> Result<Option<f64>> {
+    parsed
+        .one("promote-margin")?
+        .map(|raw| {
+            let trimmed = raw.trim().trim_end_matches('%');
+            let pct = trimmed
+                .parse::<f64>()
+                .map_err(|err| Error::Usage(format!("--promote-margin {raw:?}: {err}")))?;
+            if !pct.is_finite() || pct < 0.0 {
+                return Err(Error::Usage(format!(
+                    "--promote-margin must be a finite number >= 0, got {raw:?}"
+                )));
+            }
+            Ok(pct)
+        })
+        .transpose()
+}
+
+fn apply_hook_overrides(parsed: &ParsedArgs, plan: &mut Plan) -> Result<bool> {
+    let mut changed = false;
+    if let Some(pre) = parsed.one("pre-check")? {
+        let norm = (!pre.trim().is_empty()).then(|| pre.trim().to_owned());
+        if plan.pre_check_command != norm {
+            plan.pre_check_command = norm;
+            changed = true;
+        }
+    }
+    if let Some(gate) = parsed.one("gate")? {
+        let norm = (!gate.trim().is_empty()).then(|| gate.trim().to_owned());
+        if plan.gate_command != norm {
+            plan.gate_command = norm;
+            changed = true;
+        }
+    }
+    if let Some(pct) = parse_promote_margin(parsed)?
+        && plan.promote_margin_pct != Some(pct)
+    {
+        plan.promote_margin_pct = Some(pct);
+        changed = true;
+    }
+    Ok(changed)
+}
+
 fn parse_positive_usd(flag_name: &str, raw: &str) -> Result<NanoUsd> {
     let parsed = NanoUsd::parse_decimal(raw)?;
     if parsed.is_zero() {
@@ -681,7 +742,10 @@ fn cmd_eval(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
         &state_dir.join("base"),
         &candidate_dir,
         &plan.keep,
-        &plan.eval_command,
+        EvalCommands {
+            eval: &plan.eval_command,
+            pre_check: plan.pre_check_command.as_deref(),
+        },
         &state_dir.join("scratch").join("cli-eval"),
         timeout,
     )?;

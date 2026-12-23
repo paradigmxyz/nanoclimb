@@ -2214,3 +2214,144 @@ emit(seq + 1, "run.completed", {"status":"completed","cost_usd":5.0})
 
     drop(remove_tree_force(&root));
 }
+
+#[test]
+fn export_patch_emits_git_applyable_keep_only_diff() {
+    let root = make_temp_dir("export-patch");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/solver.py"), "SCORE = 100\n").unwrap();
+    fs::write(repo.join("README.md"), "untouched\n").unwrap();
+
+    let eval_cmd = "python3 -c 'import sys; sys.path.insert(0, \"src\"); import solver; print(\"NANOCLIMB_SCORE=\" + str(solver.SCORE))'";
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let init = Command::new(bin)
+        .args([
+            "init",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--keep",
+            "src/solver.py",
+            "--eval",
+            eval_cmd,
+            "--max",
+            "Maximize solver.SCORE",
+        ])
+        .output()
+        .expect("init");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // Modify `.nanoclimb/best` keep file + plant an extra non-keep file that must NOT appear in patch.
+    let state_dir = repo.join(".nanoclimb");
+    fs::write(state_dir.join("best/src/solver.py"), "SCORE = 471\n").unwrap();
+    fs::write(
+        state_dir.join("best/README.md"),
+        "noise that must be excluded\n",
+    )
+    .unwrap();
+
+    // Also plant an unbanked leg-8 checkpoint and island-1 best to test --leg and --island selectors.
+    fs::create_dir_all(state_dir.join("scratch/host-leg-0008/best_candidate/src")).unwrap();
+    fs::write(
+        state_dir.join("scratch/host-leg-0008/best_candidate/src/solver.py"),
+        "SCORE = 517\n",
+    )
+    .unwrap();
+    fs::create_dir_all(state_dir.join("islands/island-01/best/src")).unwrap();
+    fs::write(
+        state_dir.join("islands/island-01/best/src/solver.py"),
+        "SCORE = 398\n",
+    )
+    .unwrap();
+
+    let exp = Command::new(bin)
+        .args(["export", "--patch", "--cd", repo.to_str().unwrap()])
+        .output()
+        .expect("export best patch");
+    assert!(
+        exp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let patch_text = String::from_utf8(exp.stdout).unwrap();
+    assert!(patch_text.contains("--- a/src/solver.py"), "{patch_text}");
+    assert!(patch_text.contains("+++ b/src/solver.py"), "{patch_text}");
+    assert!(patch_text.contains("+SCORE = 471"), "{patch_text}");
+    assert!(
+        !patch_text.contains("README.md"),
+        "non-keep file leaked: {patch_text}"
+    );
+
+    // Verify the exported patch cleanly passes `git apply --check` on a fresh repo matching base.
+    let apply_repo = root.join("apply-target");
+    fs::create_dir_all(apply_repo.join("src")).unwrap();
+    fs::write(apply_repo.join("src/solver.py"), "SCORE = 100\n").unwrap();
+    let patch_file = root.join("best.patch");
+    fs::write(&patch_file, &patch_text).unwrap();
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&apply_repo)
+        .status()
+        .expect("git init");
+    assert!(git_init.success());
+    let git_check = Command::new("git")
+        .args(["apply", "--check", patch_file.to_str().unwrap()])
+        .current_dir(&apply_repo)
+        .output()
+        .expect("git apply --check");
+    assert!(
+        git_check.status.success(),
+        "git apply --check failed:\n{}",
+        String::from_utf8_lossy(&git_check.stderr)
+    );
+
+    // Verify --leg 8 --out and --island 1.
+    let leg_patch_file = root.join("leg8.patch");
+    let exp_leg = Command::new(bin)
+        .args([
+            "export",
+            "--patch",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--leg",
+            "8",
+            "--out",
+            leg_patch_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("export leg patch");
+    assert!(
+        exp_leg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp_leg.stderr)
+    );
+    assert!(
+        fs::read_to_string(&leg_patch_file)
+            .unwrap()
+            .contains("+SCORE = 517")
+    );
+
+    let exp_isl = Command::new(bin)
+        .args([
+            "export",
+            "--patch",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--island",
+            "1",
+        ])
+        .output()
+        .expect("export island patch");
+    assert!(
+        exp_isl.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp_isl.stderr)
+    );
+    assert!(String::from_utf8_lossy(&exp_isl.stdout).contains("+SCORE = 398"));
+
+    drop(remove_tree_force(&root));
+}

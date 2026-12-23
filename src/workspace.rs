@@ -1,7 +1,8 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Component, Path, PathBuf},
+    process::Command,
 };
 
 use serde::Serialize;
@@ -593,4 +594,64 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
     bytes.push(b'\n');
     fs::write(&tmp, bytes).map_err(|err| Error::io("write temporary json", &tmp, err))?;
     fs::rename(&tmp, path).map_err(|err| Error::io("rename json atomically", path, err))
+}
+
+/// Generates a `git apply`-compatible unified diff between `base_dir` and `candidate_dir`
+/// scoped strictly to the declared `keep` submission files.
+///
+/// # Errors
+///
+/// Returns [`Error::PlanInvalid`] if any `keep` path is invalid, or [`Error::Io`] if reading
+/// files or invoking `diff` fails.
+pub fn export_keep_patch(base_dir: &Path, candidate_dir: &Path, keep: &[String]) -> Result<String> {
+    if keep.is_empty() {
+        return Err(Error::PlanInvalid(
+            "keep must list at least one submission file".to_owned(),
+        ));
+    }
+    let mut normalized = BTreeSet::new();
+    for raw in keep {
+        normalized.insert(validate_keep_path(raw)?);
+    }
+
+    let mut patch = String::new();
+    for rel in normalized {
+        let orig = base_dir.join(&rel);
+        let cand = candidate_dir.join(&rel);
+        let orig_bytes =
+            fs::read(&orig).map_err(|err| Error::io("read base keep file", &orig, err))?;
+        let cand_bytes =
+            fs::read(&cand).map_err(|err| Error::io("read candidate keep file", &cand, err))?;
+        if orig_bytes == cand_bytes {
+            continue;
+        }
+        let rel_posix = rel.to_string_lossy().replace('\\', "/");
+        let output = Command::new("diff")
+            .args([
+                "-u",
+                "-L",
+                &format!("a/{rel_posix}"),
+                "-L",
+                &format!("b/{rel_posix}"),
+            ])
+            .arg(&orig)
+            .arg(&cand)
+            .output()
+            .map_err(|err| Error::io("run diff -u", Path::new("diff"), err))?;
+        match output.status.code() {
+            Some(0) => {}
+            Some(1) => {
+                patch.push_str(&String::from_utf8_lossy(&output.stdout));
+            }
+            _ => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(Error::Io {
+                    context: "diff -u failed while exporting patch",
+                    path: cand,
+                    source: std::io::Error::other(stderr.trim().to_owned()),
+                });
+            }
+        }
+    }
+    Ok(patch)
 }

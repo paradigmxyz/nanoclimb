@@ -147,6 +147,7 @@ struct SharedPool {
     next_leg_number: u32,
     legs_launched: u32,
     inflight_workers: u32,
+    reserved_usd: NanoUsd,
     global_best_hash: u64,
     active_legs: Vec<(u32, usize)>,
     checked_inflight_claims: HashSet<(u32, u64)>,
@@ -231,6 +232,7 @@ pub(crate) fn run_research_loop(
             next_leg_number: initial_next_leg,
             legs_launched: 0,
             inflight_workers: 0,
+            reserved_usd: NanoUsd::ZERO,
             global_best_hash,
             active_legs: Vec::new(),
             checked_inflight_claims: HashSet::new(),
@@ -500,10 +502,15 @@ fn acquire_next_leg(
                 let slot_cap = NanoUsd::from_nano(total_cap.nano() / worker_count_u64);
                 let slot_spent = guard.state.islands[slot_idx].spent_usd;
                 let left = slot_cap.saturating_sub(slot_spent);
-                if left.nano() < min_leg_nano {
+                // Setup and retired slots reduce the pool without reducing this slot's share.
+                let pool_left = total_cap.saturating_sub(guard.state.total_spent_usd);
+                let unreserved = pool_left.saturating_sub(guard.reserved_usd);
+                if left.min(pool_left).nano() < min_leg_nano {
                     BudgetGrant::Exhausted
+                } else if unreserved.nano() < min_leg_nano {
+                    BudgetGrant::WaitForInflight
                 } else {
-                    BudgetGrant::Grant(per_leg_cap.min(left))
+                    BudgetGrant::Grant(per_leg_cap.min(left).min(unreserved))
                 }
             }
             (SwarmMode::Greedy, Some(total_cap)) => {
@@ -607,6 +614,7 @@ fn acquire_next_leg(
         guard.next_leg_number = guard.next_leg_number.saturating_add(1);
         guard.legs_launched = guard.legs_launched.saturating_add(1);
         guard.inflight_workers = guard.inflight_workers.saturating_add(1);
+        guard.reserved_usd = guard.reserved_usd.saturating_add(reserved_cap);
         guard.active_legs.push((leg_number, slot_idx));
 
         let assignment = build_slot_assignment(slot_idx, leg_number, reserved_cap, opts, &guard);
@@ -1064,6 +1072,7 @@ fn complete_assigned_leg(
         .checked_inflight_claims
         .retain(|&(lnum, _)| lnum != assignment.leg_number);
     guard.inflight_workers = guard.inflight_workers.saturating_sub(1);
+    guard.reserved_usd = guard.reserved_usd.saturating_sub(assignment.reserved_cap);
 
     let host_cp_dir = leg_checkpoint_root(opts.state_dir, assignment.leg_number);
     let executed = match leg_res {

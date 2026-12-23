@@ -129,6 +129,7 @@ pub(crate) fn evaluate_two_gate_referee(
         pool_budget: None,
         timeout_secs: REFEREE_TIMEOUT_SECS,
         event_log_path: None,
+        drain_path: None,
         referee_hook: None,
     };
     let turn = run_agent_turn(&mut turn_req);
@@ -467,6 +468,7 @@ pub(crate) fn generate_dynamic_stretch_target(req: &StretchHintRequest<'_>) -> (
         pool_budget: None,
         timeout_secs: HINT_TIMEOUT_SECS,
         event_log_path: None,
+        drain_path: None,
         referee_hook: None,
     };
     let turn = run_agent_turn(&mut turn_req);

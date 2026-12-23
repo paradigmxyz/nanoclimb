@@ -119,6 +119,7 @@ pub(crate) fn initialize_research_plan(
         pool_budget: None,
         timeout_secs: SETUP_TIMEOUT_SECS,
         event_log_path: Some(&log_path),
+        drain_path: None,
         referee_hook: None,
     };
     let turn = run_agent_turn(&mut req);

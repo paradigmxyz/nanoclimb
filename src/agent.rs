@@ -38,6 +38,7 @@ pub(crate) enum StopReason {
     BudgetReached,
     PlateauReset,
     TimedOut,
+    Drained,
 }
 
 pub(crate) struct LiveRefereeState<'a> {
@@ -190,6 +191,7 @@ pub(crate) struct AgentTurnRequest<'a, 'h, 'r> {
     pub(crate) pool_budget: Option<PoolBudgetWatch<'a>>,
     pub(crate) timeout_secs: u64,
     pub(crate) event_log_path: Option<&'a Path>,
+    pub(crate) drain_path: Option<&'a Path>,
     pub(crate) referee_hook: Option<&'h mut LiveRefereeState<'r>>,
 }
 
@@ -407,6 +409,10 @@ fn pump_events(
                     drop(writeln!(file, "{line}"));
                 }
                 telemetry.observe_json_line(&line);
+                if req.drain_path.is_some_and(Path::exists) {
+                    terminate_process_group(child);
+                    return Ok((StopReason::Drained, telemetry, None));
+                }
                 if exceeded_cost_cap(req, &telemetry) {
                     terminate_process_group(child);
                     return Ok((StopReason::BudgetReached, telemetry, None));
@@ -414,6 +420,10 @@ fn pump_events(
                 if maybe_trigger_referee_reset(&telemetry, req, started, false) {
                     terminate_process_group(child);
                     return Ok((StopReason::PlateauReset, telemetry, None));
+                }
+                if req.drain_path.is_some_and(Path::exists) {
+                    terminate_process_group(child);
+                    return Ok((StopReason::Drained, telemetry, None));
                 }
                 if exceeded_cost_cap(req, &telemetry) {
                     terminate_process_group(child);
@@ -425,11 +435,19 @@ fn pump_events(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                if req.drain_path.is_some_and(Path::exists) {
+                    terminate_process_group(child);
+                    return Ok((StopReason::Drained, telemetry, None));
+                }
                 // Also check wall-clock referee cadence while stdout is quiet (e.g. a worker
                 // sleeping inside `sleep 590` while polling background SA sweep scripts).
                 if maybe_trigger_referee_reset(&telemetry, req, started, true) {
                     terminate_process_group(child);
                     return Ok((StopReason::PlateauReset, telemetry, None));
+                }
+                if req.drain_path.is_some_and(Path::exists) {
+                    terminate_process_group(child);
+                    return Ok((StopReason::Drained, telemetry, None));
                 }
                 if exceeded_cost_cap(req, &telemetry) {
                     terminate_process_group(child);

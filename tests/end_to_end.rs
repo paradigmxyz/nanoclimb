@@ -2214,3 +2214,160 @@ emit(seq + 1, "run.completed", {"status":"completed","cost_usd":5.0})
 
     drop(remove_tree_force(&root));
 }
+
+#[test]
+fn preflight_rejects_unknown_model_before_seed_verification() {
+    let root = make_temp_dir("preflight-fail");
+    let repo = root.join("repo");
+    let seed = root.join("seed");
+    let sentinel = root.join("seed_eval_ran");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+    fs::write(repo.join("solver.py"), "SCORE = 100\n").unwrap();
+    fs::write(seed.join("solver.py"), "SCORE = 200\n").unwrap();
+
+    let init_eval = "python3 -c 'import solver; print(\"NANOCLIMB_SCORE=\" + str(solver.SCORE))'";
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let init = Command::new(bin)
+        .args([
+            "init",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            init_eval,
+            "--max",
+            "Maximize solver.SCORE",
+        ])
+        .output()
+        .expect("init");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // Replace eval_command in plan.json with one that writes `sentinel` if invoked during seed verification.
+    let plan_path = repo.join(".nanoclimb/plan.json");
+    let mut plan_val: Value = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+    plan_val["eval_command"] =
+        Value::String(format!("touch '{}' && {init_eval}", sentinel.display()));
+    fs::write(&plan_path, serde_json::to_vec_pretty(&plan_val).unwrap()).unwrap();
+
+    let bad_nc = root.join("bad_nc.sh");
+    fs::write(
+        &bad_nc,
+        "#!/bin/sh\necho 'error: unknown model: claude-opus-9-9' >&2\nexit 2\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&bad_nc, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let run = Command::new(bin)
+        .args([
+            "run",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            bad_nc.to_str().unwrap(),
+            "--model",
+            "claude-opus-9-9",
+            "--seed-dir",
+            seed.to_str().unwrap(),
+            "--legs",
+            "1",
+        ])
+        .output()
+        .expect("run preflight fail");
+    assert!(!run.status.success(), "expected preflight failure");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("preflight agent failed"),
+        "stderr:\n{stderr}"
+    );
+    assert!(stderr.contains("unknown model"), "stderr:\n{stderr}");
+    assert!(
+        !sentinel.exists(),
+        "seed verification must not run when preflight fails"
+    );
+
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn skip_preflight_flag_bypasses_preflight_check() {
+    let root = make_temp_dir("skip-preflight");
+    let repo = root.join("repo");
+    let preflight_hit = root.join("preflight_hit");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("solver.py"), "SCORE = 100\n").unwrap();
+
+    let eval_cmd = "python3 -c 'import solver; print(\"NANOCLIMB_SCORE=\" + str(solver.SCORE))'";
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let init = Command::new(bin)
+        .args([
+            "init",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            eval_cmd,
+            "--max",
+            "Maximize solver.SCORE",
+        ])
+        .output()
+        .expect("init");
+    assert!(init.status.success());
+
+    let fake_nc = root.join("fake_nc_skip.sh");
+    fs::write(
+        &fake_nc,
+        format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             PROMPT=$(cat)\n\
+             case \"$PROMPT\" in\n\
+               'Pre-flight health check:'*) touch '{}'; exit 9 ;;\n\
+             esac\n\
+             printf '{{\"protocol_version\":1,\"request_id\":\"r\",\"seq\":1,\"type\":\"run.completed\",\"payload\":{{\"status\":\"completed\",\"cost_usd\":0.01,\"cost_status\":\"reported_by_provider\"}}}}\\n'\n",
+            preflight_hit.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&fake_nc, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let run = Command::new(bin)
+        .args([
+            "run",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            fake_nc.to_str().unwrap(),
+            "--no-referee",
+            "--skip-preflight",
+            "--legs",
+            "1",
+        ])
+        .output()
+        .expect("run skip preflight");
+    assert!(
+        run.status.success(),
+        "skip-preflight run failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        !preflight_hit.exists(),
+        "preflight prompt should not be sent with --skip-preflight"
+    );
+
+    drop(remove_tree_force(&root));
+}

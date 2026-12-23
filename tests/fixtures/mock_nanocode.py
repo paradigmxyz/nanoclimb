@@ -93,6 +93,16 @@ emit(
     },
 )
 
+# 0. Pre-flight model/auth smoke check
+if prompt.startswith("Pre-flight health check:"):
+    emit(2, "assistant.message", {"model_call_index": 1, "text": "OK"})
+    emit(
+        3,
+        "run.completed",
+        {"status": "completed", "cost_usd": 0.0, "cost_status": "reported_by_provider"},
+    )
+    sys.exit(0)
+
 # 1. Stateless Multi-Tier Stretch-Hint Generator call
 if "You are setting a numeric stretch goal for one worker" in prompt:
     assert (

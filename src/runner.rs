@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     agent::{
         AgentTurnRequest, LivePoolBudget, LiveRefereeState, PoolBudgetWatch, StopReason,
-        run_agent_turn,
+        preflight_agent_check, run_agent_turn,
     },
     cost::NanoUsd,
     error::{Error, Result},
@@ -140,6 +140,7 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) context_window_override: Option<u64>,
     pub(crate) leg_timeout_secs: u64,
     pub(crate) apply_to_workspace: bool,
+    pub(crate) preflight_enabled: bool,
 }
 
 struct SharedPool {
@@ -206,6 +207,16 @@ pub(crate) fn run_research_loop(
     err_out: &mut dyn Write,
 ) -> Result<()> {
     assert!(opts.workers >= 1);
+
+    if opts.preflight_enabled {
+        preflight_agent_check(
+            opts.nc_bin,
+            opts.state_dir,
+            opts.models,
+            opts.extra_nc_args,
+            err_out,
+        )?;
+    }
 
     let worker_count = usize::try_from(opts.workers).unwrap_or(1);
     ensure_islands_initialized(opts, plan, state, worker_count, err_out)?;

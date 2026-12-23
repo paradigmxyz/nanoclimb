@@ -99,8 +99,9 @@ impl NanoUsd {
         if fractional == 0 {
             return whole.to_string();
         }
-        let padded = format!("{fractional:09}");
-        format!("{whole}.{}", padded.trim_end_matches('0'))
+        let mut amount = format!("{whole}.{fractional:09}");
+        amount.truncate(amount.trim_end_matches('0').len());
+        amount
     }
 
     pub fn display_cents(self) -> String {

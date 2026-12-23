@@ -289,6 +289,75 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
     assert!(staircase_prompt.contains("eval#22@39.0m:"));
 }
 
+#[cfg(unix)]
+#[test]
+fn failed_attempt_charges_reported_costs_without_completing_a_leg() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = make_temp_dir("failed-attempt-cost");
+    let mock = root.join("mock.sh");
+    fs::write(
+        &mock,
+        r#"#!/bin/sh
+cat >/dev/null
+if [ -z "$NC_WORKER_SLOT" ]; then
+    echo '{"type":"run.completed","payload":{"cost_usd":0.25}}'
+elif [ "$SCENARIO" = hint-only ]; then
+    exit 75
+elif [ -f "$RETRY_MARKER" ]; then
+    echo '{"type":"run.completed","payload":{"cost_usd":0.20}}'
+else
+    echo '{"type":"run.failed","payload":{"cost_usd":0.10}}'
+    [ "$SCENARIO" = retry ] || exit 75
+    : > "$RETRY_MARKER"
+    exit 1
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (mode, scenario, expected) in [
+        ("greedy", "hint-only", "0.25"),
+        ("isolated", "failed-turn", "0.35"),
+        ("greedy", "retry", "0.8"),
+        ("isolated", "retry", "0.8"),
+    ] {
+        let case = root.join(mode).join(scenario);
+        let repo = stage_sample_repo(&case);
+        let output = Command::new(env!("CARGO_BIN_EXE_nanoclimb"))
+            .env("SCENARIO", scenario)
+            .env("RETRY_MARKER", case.join("failed"))
+            .current_dir(&repo)
+            .arg("--nc")
+            .arg(&mock)
+            .args(["--keep", "solver.py", "--min"])
+            .args(["--eval", "PYTHONPATH=. python3 tests/verify.py"])
+            .args(["--swarm-mode", mode, "--legs", "1"])
+            .args(["--hint-first-leg", "--no-referee", "--yes"])
+            .arg("Minimize cycles")
+            .output()
+            .unwrap();
+        let retry = scenario == "retry";
+        assert_eq!(output.status.success(), retry, "{mode} {scenario}");
+        let status = read_status_json(&repo);
+        assert_eq!(status["total_spent_usd"], expected, "{mode} {scenario}");
+        assert_eq!(status["islands"][0]["spent_usd"], expected);
+        let legs = status["completed_legs"].as_array().unwrap();
+        assert_eq!(legs.len(), usize::from(retry));
+        assert_eq!(status["islands"][0]["legs_completed"], legs.len());
+        let history = repo.join(".nanoclimb/history.jsonl");
+        if retry {
+            assert_eq!(legs[0]["spent_usd"], "0.45");
+            let record: Value = serde_json::from_slice(&fs::read(history).unwrap()).unwrap();
+            assert_eq!(record, legs[0]);
+        } else {
+            assert!(!history.exists());
+        }
+    }
+    drop(remove_tree_force(&root));
+}
+
 #[test]
 fn isolated_home_strips_oauth_refresh_token_and_creates_readonly_copy() {
     let root = make_temp_dir("oauth-strip");

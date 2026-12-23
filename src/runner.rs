@@ -29,7 +29,7 @@ use crate::{
     setup::load_plan,
     workspace::{
         IsolatedAgentHome, copy_clean_tree, hash_keep_files, overlay_keep_files, remove_tree_force,
-        stage_isolated_agent_home, write_json_atomic,
+        stage_isolated_agent_home, write_json_bytes_atomic,
     },
 };
 
@@ -107,6 +107,10 @@ pub struct RunState {
 }
 
 impl RunState {
+    pub(crate) fn save(&self, dir: &Path) -> Result<()> {
+        write_json_bytes_atomic(&dir.join("state.json"), serde_json::to_vec(self))
+    }
+
     pub const fn initial(baseline_score: f64, setup_cost: NanoUsd) -> Self {
         Self {
             incumbent_score: baseline_score,
@@ -142,8 +146,8 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) apply_to_workspace: bool,
 }
 
-struct SharedPool {
-    state: RunState,
+struct SharedPool<'a> {
+    state: &'a mut RunState,
     next_leg_number: u32,
     legs_launched: u32,
     inflight_workers: u32,
@@ -178,11 +182,10 @@ struct StagedLeg<'a> {
     leg_cap: NanoUsd,
     leg_root: PathBuf,
     host_leg_dir: PathBuf,
-    eval_checkpoint_dir: PathBuf,
     work_dir: PathBuf,
     bin_dir: PathBuf,
     isolated_home: IsolatedAgentHome,
-    eval_server: Option<WorkerEvalServer>,
+    eval_server: WorkerEvalServer,
 }
 
 pub(crate) fn load_or_init_state(
@@ -195,7 +198,7 @@ pub(crate) fn load_or_init_state(
         return serde_json::from_slice(&bytes).map_err(|err| Error::json("parse state.json", err));
     }
     let state = RunState::initial(baseline_score, setup_cost);
-    write_json_atomic(&path, &state)?;
+    state.save(state_dir)?;
     Ok(state)
 }
 
@@ -225,9 +228,10 @@ pub(crate) fn run_research_loop(
         .max(max_logged)
         .max(max_scratch)
         .saturating_add(1);
+    let initial_spent = state.total_spent_usd;
     let pool = Arc::new((
         Mutex::new(SharedPool {
-            state: state.clone(),
+            state,
             next_leg_number: initial_next_leg,
             legs_launched: 0,
             inflight_workers: 0,
@@ -242,14 +246,14 @@ pub(crate) fn run_research_loop(
         Arc::new(LivePoolBudget::new(
             opts.state_dir.to_path_buf(),
             worker_count,
-            state.total_spent_usd,
+            initial_spent,
             live_total_budget_cap(opts, plan),
         ))
     });
     let log_lock = Arc::new(Mutex::new(()));
 
-    let mut worker_errors: Vec<Error> = Vec::new();
-    thread::scope(|scope| {
+    let first_error = thread::scope(move |scope| {
+        let mut first_error = None;
         let mut handles = Vec::with_capacity(worker_count);
         for slot_idx in 0..worker_count {
             let pool_ref = Arc::clone(&pool);
@@ -268,21 +272,15 @@ pub(crate) fn run_research_loop(
         }
         for handle in handles {
             if let Ok(Err(err)) = handle.join() {
-                worker_errors.push(err);
+                first_error.get_or_insert(err);
             }
         }
+        first_error
     });
 
-    {
-        let (lock, _) = &*pool;
-        let guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *state = guard.state.clone();
-    }
-    write_json_atomic(&opts.state_dir.join("state.json"), state)?;
+    state.save(opts.state_dir)?;
 
-    if let Some(first_err) = worker_errors.into_iter().next() {
+    if let Some(first_err) = first_error {
         return Err(first_err);
     }
 
@@ -367,7 +365,7 @@ fn ensure_islands_initialized(
             score_history: vec![init_score],
         });
     }
-    write_json_atomic(&opts.state_dir.join("state.json"), state)
+    state.save(opts.state_dir)
 }
 
 fn island_dir(state_dir: &Path, island_id: u32) -> PathBuf {
@@ -424,7 +422,9 @@ fn run_worker_slot(
         else {
             return Ok(());
         };
-        let leg_res = execute_assigned_leg(opts, plan, &assignment, live_budget, log_lock);
+        let mut spent = NanoUsd::ZERO;
+        let leg_res =
+            execute_assigned_leg(opts, plan, &assignment, live_budget, log_lock, &mut spent);
         match complete_assigned_leg(
             opts,
             plan,
@@ -432,7 +432,7 @@ fn run_worker_slot(
             live_budget.map(Arc::as_ref),
             log_lock,
             &assignment,
-            leg_res,
+            (spent, leg_res),
         ) {
             Ok(()) => {
                 consecutive_failures = 0;
@@ -627,8 +627,7 @@ fn collect_unchecked_inflight_breakthroughs(
     pool: &mut SharedPool,
 ) -> Vec<InflightCandidate> {
     let mut staged = Vec::new();
-    let active_snapshot = pool.active_legs.clone();
-    for (inflight_leg, owner_slot) in active_snapshot {
+    for &(inflight_leg, owner_slot) in &pool.active_legs {
         let cp_root = leg_checkpoint_root(opts.state_dir, inflight_leg);
         let _cp_lock = acquire_leg_checkpoint_lock(&cp_root);
         let Some(claimed_score) = read_leg_checkpoint_score(&cp_root) else {
@@ -719,9 +718,7 @@ fn verify_and_promote_inflight_candidates(
                     owner_isl.best_score = verified.score;
                     owner_isl.best_hash = winner_hash;
                 }
-                if let Err(err) =
-                    write_json_atomic(&opts.state_dir.join("state.json"), &guard.state)
-                {
+                if let Err(err) = guard.state.save(opts.state_dir) {
                     drop(remove_tree_force(&cand.stage_dir));
                     return Err(err);
                 }
@@ -850,7 +847,6 @@ struct ExecutedLeg {
     target_hint: Option<f64>,
     model_label: String,
     turns: u32,
-    total_leg_spent: NanoUsd,
     stop_reason: String,
     referee_checks: Vec<RefereeCheckRecord>,
     verified_best: Option<(f64, PathBuf, u64)>,
@@ -862,6 +858,7 @@ fn execute_assigned_leg(
     assignment: &LegAssignment,
     live_budget: Option<&Arc<LivePoolBudget>>,
     log_lock: &Arc<Mutex<()>>,
+    spent: &mut NanoUsd,
 ) -> Result<ExecutedLeg> {
     let chosen_model = choose_leg_model(opts.models, assignment.leg_number.saturating_sub(1));
     let scratch_parent = opts.state_dir.join("scratch");
@@ -895,30 +892,19 @@ fn execute_assigned_leg(
             }
         };
 
-    if let Some(lb) = live_budget {
+    *spent = hint_cost;
+    let pool_exhausted = live_budget.is_some_and(|lb| {
         lb.set_slot_inflight(assignment.island_idx, hint_cost.nano());
-        let pool_cap = lb.cap_nano();
-        if pool_cap < u64::MAX && lb.total_live_nano() >= pool_cap {
-            return Ok(ExecutedLeg {
-                hint_tier,
-                target_hint,
-                model_label: chosen_model.unwrap_or("default").to_owned(),
-                turns: 0,
-                total_leg_spent: hint_cost,
-                stop_reason: "budget_reached".to_owned(),
-                referee_checks: Vec::new(),
-                verified_best: None,
-            });
-        }
-    }
+        let cap = lb.cap_nano();
+        cap < u64::MAX && lb.total_live_nano() >= cap
+    });
     let worker_cap = assignment.reserved_cap.saturating_sub(hint_cost);
-    if worker_cap.is_zero() {
+    if pool_exhausted || worker_cap.is_zero() {
         return Ok(ExecutedLeg {
             hint_tier,
             target_hint,
             model_label: chosen_model.unwrap_or("default").to_owned(),
             turns: 0,
-            total_leg_spent: hint_cost,
             stop_reason: "budget_reached".to_owned(),
             referee_checks: Vec::new(),
             verified_best: None,
@@ -933,7 +919,7 @@ fn execute_assigned_leg(
         slot_idx: assignment.island_idx,
         live_budget: live_budget.cloned(),
     };
-    let mut staged = stage_clean_leg(
+    let staged = stage_clean_leg(
         opts.state_dir,
         plan,
         assignment,
@@ -950,38 +936,28 @@ fn execute_assigned_leg(
         plan,
         &staged,
         assignment.starting_score,
-        hint_cost,
+        spent,
         live_budget.map(Arc::as_ref),
         log_lock,
     );
-    drop(staged.eval_server.take());
+    drop(staged.eval_server);
+    let cleanup = || drop(remove_tree_force(&staged.leg_root));
+    let (stop_reason, referee_checks, turns) = exec_res.inspect_err(|_| cleanup())?;
     let verified_best = harvest_leg_candidates(
         opts.state_dir,
         plan,
-        &staged.eval_checkpoint_dir,
+        &staged.host_leg_dir,
         &staged.leg_root,
         seed_hash,
         assignment.leg_number,
     );
-    drop(remove_tree_force(&staged.leg_root));
-
-    let (worker_and_ref_spent, stop_reason, referee_checks, turns) = match exec_res {
-        Ok(ok) => ok,
-        Err(err) => {
-            if let Some((_, ref dir, _)) = verified_best {
-                drop(remove_tree_force(dir));
-            }
-            drop(remove_tree_force(&staged.host_leg_dir));
-            return Err(err);
-        }
-    };
+    cleanup();
 
     Ok(ExecutedLeg {
         hint_tier,
         target_hint,
         model_label: chosen_model.unwrap_or("default").to_owned(),
         turns,
-        total_leg_spent: hint_cost.saturating_add(worker_and_ref_spent),
         stop_reason,
         referee_checks,
         verified_best,
@@ -1050,7 +1026,7 @@ fn complete_assigned_leg(
     live_budget: Option<&LivePoolBudget>,
     log_lock: &Arc<Mutex<()>>,
     assignment: &LegAssignment,
-    leg_res: Result<ExecutedLeg>,
+    (spent, leg_res): (NanoUsd, Result<ExecutedLeg>),
 ) -> Result<()> {
     let (lock, cvar) = &**pool;
     let notify_guard = NotifyOnDrop(cvar);
@@ -1066,35 +1042,29 @@ fn complete_assigned_leg(
     guard.inflight_workers = guard.inflight_workers.saturating_sub(1);
 
     let host_cp_dir = leg_checkpoint_root(opts.state_dir, assignment.leg_number);
+    // A retry can reclaim the leg slot, but never the cost already reported.
+    let slot_idx = assignment.island_idx;
+    guard.state.total_spent_usd = guard.state.total_spent_usd.saturating_add(spent);
+    if let Some(lb) = live_budget {
+        lb.commit_slot(slot_idx, guard.state.total_spent_usd);
+    }
+    let island = &mut guard.state.islands[slot_idx];
+    island.spent_usd = island.spent_usd.saturating_add(spent);
+
     let executed = match leg_res {
         Ok(done) => done,
         Err(err) => {
-            if let Some(lb) = live_budget {
-                lb.clear_slot(assignment.island_idx);
-            }
             guard.legs_launched = guard.legs_launched.saturating_sub(1);
+            let saved = guard.state.save(opts.state_dir);
             drop(guard);
             drop(remove_tree_force(&host_cp_dir));
+            saved?;
             return Err(err);
         }
     };
 
-    guard.state.total_spent_usd = guard
-        .state
-        .total_spent_usd
-        .saturating_add(executed.total_leg_spent);
-    if let Some(lb) = live_budget {
-        lb.commit_slot(assignment.island_idx, guard.state.total_spent_usd);
-    }
-
-    let slot_idx = assignment.island_idx;
-    let island_id = guard.state.islands[slot_idx].island;
-    guard.state.islands[slot_idx].spent_usd = guard.state.islands[slot_idx]
-        .spent_usd
-        .saturating_add(executed.total_leg_spent);
-    guard.state.islands[slot_idx].legs_completed = guard.state.islands[slot_idx]
-        .legs_completed
-        .saturating_add(1);
+    let island_id = island.island;
+    island.legs_completed = island.legs_completed.saturating_add(1);
 
     let mut improved_island = false;
     let mut improved_global = false;
@@ -1185,13 +1155,13 @@ fn complete_assigned_leg(
         improved_island,
         improved_incumbent: improved_global,
         turns: executed.turns,
-        spent_usd: executed.total_leg_spent,
+        spent_usd: spent,
         stop_reason: executed.stop_reason,
         referee_checks: executed.referee_checks,
     };
 
     guard.state.completed_legs.push(record.clone());
-    write_json_atomic(&opts.state_dir.join("state.json"), &guard.state)?;
+    guard.state.save(opts.state_dir)?;
     append_history_record(opts.state_dir, &record)?;
     let incumbent_now = guard.state.incumbent_score;
     drop(guard);
@@ -1277,9 +1247,7 @@ fn stage_clean_leg<'a>(
     let leg_root = state_dir
         .join("scratch")
         .join(format!("leg-{:04}", assignment.leg_number));
-    let host_leg_dir = state_dir
-        .join("scratch")
-        .join(format!("host-leg-{:04}", assignment.leg_number));
+    let host_leg_dir = leg_checkpoint_root(state_dir, assignment.leg_number);
     remove_tree_force(&leg_root)?;
     remove_tree_force(&host_leg_dir)?;
     fs::create_dir_all(&host_leg_dir)
@@ -1301,15 +1269,13 @@ fn stage_clean_leg<'a>(
     };
 
     let island_id = pool_logger.island;
-    let (server, bin_dir) = WorkerEvalServer::start(
+    let (eval_server, bin_dir) = WorkerEvalServer::start(
         base_dir,
         &leg_root,
         host_leg_dir.clone(),
         spec,
         Some(pool_logger),
     )?;
-    let eval_server = Some(server);
-    let eval_checkpoint_dir = host_leg_dir.clone();
 
     Ok(StagedLeg {
         leg_number: assignment.leg_number,
@@ -1323,7 +1289,6 @@ fn stage_clean_leg<'a>(
         leg_cap,
         leg_root,
         host_leg_dir,
-        eval_checkpoint_dir,
         work_dir,
         bin_dir,
         isolated_home,
@@ -1336,10 +1301,10 @@ fn execute_single_leg_turn(
     plan: &Plan,
     ctx: &StagedLeg<'_>,
     starting_score: f64,
-    hint_cost: NanoUsd,
+    spent: &mut NanoUsd,
     live_budget: Option<&LivePoolBudget>,
     log_lock: &Arc<Mutex<()>>,
-) -> Result<(NanoUsd, String, Vec<RefereeCheckRecord>, u32)> {
+) -> Result<(String, Vec<RefereeCheckRecord>, u32)> {
     let log_path = opts
         .state_dir
         .join("logs")
@@ -1352,7 +1317,6 @@ fn execute_single_leg_turn(
         log_lock: Some(log_lock.as_ref()),
         nc_bin: opts.nc_bin,
         host_leg_dir: &ctx.host_leg_dir,
-        eval_events_dir: &ctx.eval_checkpoint_dir,
         plan,
         starting_score,
         model: ctx.model,
@@ -1375,6 +1339,15 @@ fn execute_single_leg_turn(
     };
 
     let initial_prompt = build_worker_prompt(plan, starting_score, ctx.target);
+    let hint_cost = *spent;
+    let mut update_spend = |worker: NanoUsd, referee| {
+        let total = worker.saturating_add(referee);
+        *spent = hint_cost.saturating_add(total);
+        if let Some(lb) = live_budget {
+            lb.set_slot_inflight(ctx.slot_idx, spent.nano());
+        }
+        total
+    };
     let pool_watch = live_budget.map(|budget| PoolBudgetWatch {
         budget,
         slot_idx: ctx.slot_idx,
@@ -1429,7 +1402,12 @@ fn execute_single_leg_turn(
             event_log_path: Some(&log_path),
             referee_hook: hook_opt,
         };
-        let outcome = run_agent_turn(&mut req)?;
+        let outcome = run_agent_turn(&mut req);
+        if let Ok(turn) = &outcome {
+            cumulative_worker_spent = cumulative_worker_spent.saturating_add(turn.telemetry.cost());
+        }
+        let mut total_spent = update_spend(cumulative_worker_spent, ref_state.referee_spent);
+        let outcome = outcome?;
         if !is_resumed_turn
             && outcome.stop_reason == StopReason::Completed
             && outcome.exit_code.is_some_and(|code| code != 0)
@@ -1446,7 +1424,6 @@ fn execute_single_leg_turn(
         }
 
         turns_executed = turns_executed.saturating_add(1);
-        cumulative_worker_spent = cumulative_worker_spent.saturating_add(outcome.telemetry.cost());
         if session_id.is_none()
             && let Some(sid) = outcome.telemetry.session_id().filter(|s| !s.is_empty())
         {
@@ -1464,11 +1441,6 @@ fn execute_single_leg_turn(
             ref_state.prior_steps.push(shifted);
         }
         cumulative_telemetry_elapsed = base_offset + outcome.telemetry.elapsed_secs();
-
-        let mut total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
-        if let Some(lb) = live_budget {
-            lb.set_slot_inflight(ctx.slot_idx, hint_cost.saturating_add(total_spent).nano());
-        }
 
         if outcome.stop_reason == StopReason::PlateauReset {
             break "plateau_reset";
@@ -1514,10 +1486,7 @@ fn execute_single_leg_turn(
             outcome.telemetry.live_context_tokens(),
             cumulative_telemetry_elapsed,
         );
-        total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
-        if let Some(lb) = live_budget {
-            lb.set_slot_inflight(ctx.slot_idx, hint_cost.saturating_add(total_spent).nano());
-        }
+        total_spent = update_spend(cumulative_worker_spent, ref_state.referee_spent);
         if should_reset {
             break "plateau_reset";
         }
@@ -1536,9 +1505,7 @@ fn execute_single_leg_turn(
         );
     };
 
-    let total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
     Ok((
-        total_spent,
         stop_reason.to_owned(),
         ref_state.checks,
         turns_executed.max(1),

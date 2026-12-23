@@ -581,7 +581,7 @@ impl WorkerEvalServer {
                     }
                 }
                 if !dispatched {
-                    thread::sleep(Duration::from_millis(10));
+                    thread::park_timeout(Duration::from_millis(10));
                 }
             }
         });
@@ -601,6 +601,7 @@ impl Drop for WorkerEvalServer {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
         if let Some(handle) = self.join_handle.take() {
+            handle.thread().unpark();
             drop(handle.join());
         }
         drop(remove_tree_force(&self.ipc_dir));
@@ -769,7 +770,7 @@ pub(crate) fn run_worker_eval_via_ipc(
     }
 
     let wait_started = Instant::now();
-    let max_wait = Duration::from_secs(3_600);
+    let max_wait = Duration::from_hours(1);
     let resp_res = loop {
         if resp_path.is_file() {
             let bytes = fs::read(&resp_path)

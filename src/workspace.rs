@@ -581,6 +581,15 @@ fn make_writable_if_exists(path: &Path) {
 }
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_json_bytes_atomic(path, serde_json::to_vec_pretty(value))
+}
+
+pub(crate) fn write_json_bytes_atomic(
+    path: &Path,
+    data: serde_json::Result<Vec<u8>>,
+) -> Result<()> {
+    let mut bytes = data.map_err(|err| Error::json("serialize state json", err))?;
+    bytes.push(b'\n');
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| Error::io("create state parent directory", parent, err))?;
@@ -588,9 +597,6 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
     let tid = format!("{:?}", std::thread::current().id());
     let clean_tid: String = tid.chars().filter(char::is_ascii_alphanumeric).collect();
     let tmp = path.with_extension(format!("tmp.{}.{clean_tid}", std::process::id()));
-    let mut bytes =
-        serde_json::to_vec_pretty(value).map_err(|err| Error::json("serialize state json", err))?;
-    bytes.push(b'\n');
     fs::write(&tmp, bytes).map_err(|err| Error::io("write temporary json", &tmp, err))?;
     fs::rename(&tmp, path).map_err(|err| Error::io("rename json atomically", path, err))
 }

@@ -423,7 +423,7 @@ fn cmd_init(
     let (workspace, state_dir) = resolve_paths(parsed)?;
     let (plan, setup_cost) = execute_setup(parsed, &workspace, &state_dir, goal_words, err_out)?;
     let state = RunState::initial(plan.baseline_score, setup_cost);
-    write_json_atomic(&state_dir.join("state.json"), &state)?;
+    state.save(&state_dir)?;
     print_plan_summary(&plan, &state_dir, setup_cost, err_out)?;
     let rendered =
         serde_json::to_string_pretty(&plan).map_err(|err| Error::json("format plan", err))?;
@@ -474,7 +474,7 @@ fn cmd_auto(
         let (plan, setup_cost) =
             execute_setup(parsed, &workspace, &state_dir, goal_words, err_out)?;
         let state = RunState::initial(plan.baseline_score, setup_cost);
-        write_json_atomic(&state_dir.join("state.json"), &state)?;
+        state.save(&state_dir)?;
         print_plan_summary(&plan, &state_dir, setup_cost, err_out)?;
         maybe_confirm_interactive(parsed.flag("yes"), err_out)?;
         (plan, state)

@@ -48,7 +48,6 @@ pub(crate) struct LiveRefereeState<'a> {
     /// Host-only directory strictly outside `leg_root` so referee state and verdicts never exist
     /// inside the worker's sandbox bind mount.
     pub(crate) host_leg_dir: &'a Path,
-    pub(crate) eval_events_dir: &'a Path,
     pub(crate) plan: &'a Plan,
     pub(crate) starting_score: f64,
     pub(crate) model: Option<&'a str>,
@@ -139,10 +138,6 @@ impl LivePoolBudget {
         self.committed_nano
             .load(Ordering::Acquire)
             .saturating_add(inflight)
-    }
-
-    pub(crate) fn clear_slot(&self, slot_idx: usize) {
-        self.set_slot_inflight(slot_idx, 0);
     }
 
     pub(crate) fn commit_slot(&self, slot_idx: usize, new_total_committed: NanoUsd) {
@@ -267,6 +262,7 @@ pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<A
     let stderr_buf = Arc::new(Mutex::new(String::new()));
     let stderr_buf_writer = Arc::clone(&stderr_buf);
     let stderr_pipe = child.stderr.take();
+    let (done, drained) = mpsc::channel();
     thread::spawn(move || {
         let Some(mut pipe) = stderr_pipe else {
             return;
@@ -287,12 +283,14 @@ pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<A
                 }
             }
         }
+        let _ = done.send(());
     });
     let mut log_file = open_optional_log(req.event_log_path)?;
     let (stop_reason, telemetry, exit_code) =
         pump_events(&mut child, &rx, req, started, log_file.as_mut())?;
     drop(rx);
-    thread::sleep(Duration::from_millis(STDERR_DRAIN_WAIT_MS));
+    // A descendant may still hold the pipe open. Keep the partial tail on timeout.
+    let _ = drained.recv_timeout(Duration::from_millis(STDERR_DRAIN_WAIT_MS));
     let stderr_tail = {
         let guard = stderr_buf
             .lock()
@@ -452,22 +450,14 @@ fn pump_events(
 }
 
 fn wait_briefly_then_reap(child: &mut std::process::Child) -> Option<i32> {
-    let wait_start = Instant::now();
-    let mut observed_code = None;
-    while wait_start.elapsed() < Duration::from_millis(TERMINAL_EXIT_WAIT_MS) {
-        if let Ok(Some(status)) = child.try_wait() {
-            observed_code = status.code();
-            break;
-        }
-        thread::sleep(Duration::from_millis(TERMINAL_EXIT_POLL_MS));
+    let deadline = Instant::now() + Duration::from_millis(TERMINAL_EXIT_WAIT_MS);
+    let mut delay = Duration::from_millis(1);
+    while Instant::now() < deadline && !matches!(child.try_wait(), Ok(Some(_))) {
+        thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = (delay * 2).min(Duration::from_millis(TERMINAL_EXIT_POLL_MS));
     }
     terminate_process_group(child);
-    if observed_code.is_none()
-        && let Ok(Some(status)) = child.try_wait()
-    {
-        observed_code = status.code();
-    }
-    observed_code
+    child.try_wait().ok().flatten()?.code()
 }
 
 fn exceeded_cost_cap(req: &AgentTurnRequest<'_, '_, '_>, telemetry: &TurnTelemetry) -> bool {
@@ -551,7 +541,7 @@ impl LiveRefereeState<'_> {
         let (record, should_reset) = evaluate_two_gate_referee(&RefereeEvalParams {
             nc_bin: self.nc_bin,
             host_scratch_parent: &referee_scratch,
-            eval_events_dir: self.eval_events_dir,
+            eval_events_dir: self.host_leg_dir,
             plan: self.plan,
             starting_score: self.starting_score,
             model: effective_model,

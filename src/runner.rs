@@ -3,7 +3,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -143,6 +143,7 @@ pub(crate) struct RunOptions<'a> {
 }
 
 struct SharedPool {
+    worker_panicked: bool,
     state: RunState,
     next_leg_number: u32,
     legs_launched: u32,
@@ -227,6 +228,7 @@ pub(crate) fn run_research_loop(
         .saturating_add(1);
     let pool = Arc::new((
         Mutex::new(SharedPool {
+            worker_panicked: false,
             state: state.clone(),
             next_leg_number: initial_next_leg,
             legs_launched: 0,
@@ -248,14 +250,14 @@ pub(crate) fn run_research_loop(
     });
     let log_lock = Arc::new(Mutex::new(()));
 
-    let mut worker_errors: Vec<Error> = Vec::new();
-    thread::scope(|scope| {
+    let workers = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(worker_count);
         for slot_idx in 0..worker_count {
             let pool_ref = Arc::clone(&pool);
             let budget_ref = live_budget.clone();
             let log_ref = Arc::clone(&log_lock);
             handles.push(scope.spawn(move || {
+                let _guard = StopOnWorkerPanic(&pool_ref);
                 run_worker_slot(
                     slot_idx,
                     opts,
@@ -266,11 +268,7 @@ pub(crate) fn run_research_loop(
                 )
             }));
         }
-        for handle in handles {
-            if let Ok(Err(err)) = handle.join() {
-                worker_errors.push(err);
-            }
-        }
+        join_workers(handles)
     });
 
     {
@@ -282,9 +280,7 @@ pub(crate) fn run_research_loop(
     }
     write_json_atomic(&opts.state_dir.join("state.json"), state)?;
 
-    if let Some(first_err) = worker_errors.into_iter().next() {
-        return Err(first_err);
-    }
+    workers?;
 
     writeln!(
         err_out,
@@ -297,6 +293,37 @@ pub(crate) fn run_research_loop(
         state.completed_legs.len()
     )
     .map_err(|err| Error::io("write final summary", Path::new("stderr"), err))
+}
+
+// The parent may be joining a slot that is waiting on the panicked worker's
+// reservation or verification. Wake those slots from the unwinding thread.
+struct StopOnWorkerPanic<'a>(&'a (Mutex<SharedPool>, Condvar));
+
+impl Drop for StopOnWorkerPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let (lock, cvar) = self.0;
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .worker_panicked = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+fn join_workers(handles: Vec<thread::ScopedJoinHandle<'_, Result<()>>>) -> Result<()> {
+    let mut result = Ok(());
+    // Join every slot even after an error so no panic escapes the scope.
+    for (idx, handle) in handles.into_iter().enumerate() {
+        let slot_result = handle.join().unwrap_or_else(|_| {
+            Err(Error::AgentFailed {
+                phase: "worker",
+                detail: format!("slot {} panicked", idx + 1),
+            })
+        });
+        result = result.and(slot_result);
+    }
+    result
 }
 
 fn ensure_islands_initialized(
@@ -412,6 +439,7 @@ fn run_worker_slot(
     log_lock: &Arc<Mutex<()>>,
 ) -> Result<()> {
     let mut consecutive_failures = 0_u32;
+    let mut retry_at = None;
     loop {
         let Some(assignment) = acquire_next_leg(
             slot_idx,
@@ -420,6 +448,7 @@ fn run_worker_slot(
             pool,
             live_budget.map(Arc::as_ref),
             log_lock,
+            retry_at.take(),
         )?
         else {
             return Ok(());
@@ -460,11 +489,25 @@ fn run_worker_slot(
                         assignment.leg_number
                     ));
                 }
-                thread::sleep(Duration::from_millis(delay_ms));
+                retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
             }
             Err(err) => return Err(err),
         }
     }
+}
+
+// Use the assignment lock for both the panic check and the wait, so a panic
+// cannot be missed between them. Ordinary pool notifications keep the deadline.
+fn wait_for_retry<'a>(
+    guard: MutexGuard<'a, SharedPool>,
+    cvar: &Condvar,
+    retry_at: Instant,
+) -> MutexGuard<'a, SharedPool> {
+    let remaining = retry_at.saturating_duration_since(Instant::now());
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, remaining, |pool| !pool.worker_panicked)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
 }
 
 fn acquire_next_leg(
@@ -474,15 +517,24 @@ fn acquire_next_leg(
     pool: &Arc<(Mutex<SharedPool>, Condvar)>,
     live_budget: Option<&LivePoolBudget>,
     log_lock: &Arc<Mutex<()>>,
+    retry_at: Option<Instant>,
 ) -> Result<Option<LegAssignment>> {
     let (lock, cvar) = &**pool;
     let mut guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(deadline) = retry_at {
+        guard = wait_for_retry(guard, cvar, deadline);
+    }
     let per_leg_cap = opts.leg_budget_override.unwrap_or(plan.leg_budget_usd);
     let worker_count_u64 = u64::from(opts.workers.max(1));
 
     loop {
+        // A panicking slot can drop its pool lock and notify waiters before
+        // StopOnWorkerPanic runs. Never assign work in that window.
+        if guard.worker_panicked || lock.is_poisoned() {
+            return Ok(None);
+        }
         if let Some(max_legs) = opts.max_legs
             && guard.legs_launched >= max_legs
         {
@@ -627,9 +679,13 @@ fn collect_unchecked_inflight_breakthroughs(
     pool: &mut SharedPool,
 ) -> Vec<InflightCandidate> {
     let mut staged = Vec::new();
-    let active_snapshot = pool.active_legs.clone();
-    for (inflight_leg, owner_slot) in active_snapshot {
+    for &(inflight_leg, owner_slot) in &pool.active_legs {
         let cp_root = leg_checkpoint_root(opts.state_dir, inflight_leg);
+        // Assignments are visible before target generation and staging. There
+        // is nothing to lock yet, and retrying here would stall the whole pool.
+        if !cp_root.is_dir() {
+            continue;
+        }
         let _cp_lock = acquire_leg_checkpoint_lock(&cp_root);
         let Some(claimed_score) = read_leg_checkpoint_score(&cp_root) else {
             continue;
@@ -1704,4 +1760,71 @@ pub(crate) fn unit_pad(unit: &str) -> String {
 
 pub(crate) const fn default_base_threshold() -> u8 {
     DEFAULT_BASE_PLATEAU_THRESHOLD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_pool() -> (Mutex<SharedPool>, Condvar) {
+        let pool = SharedPool {
+            worker_panicked: false,
+            state: RunState::initial(1.0, NanoUsd::ZERO),
+            next_leg_number: 1,
+            legs_launched: 0,
+            inflight_workers: 0,
+            global_best_hash: 0,
+            active_legs: Vec::new(),
+            checked_inflight_claims: HashSet::new(),
+            verifying_inflight: 0,
+        };
+        (Mutex::new(pool), Condvar::new())
+    }
+
+    #[test]
+    fn panic_interrupts_retry_even_if_the_pool_is_poisoned() {
+        let pool = test_pool();
+        thread::scope(|scope| {
+            // The failing slot can only take the lock once the waiter releases it.
+            let guard = pool.0.lock().unwrap();
+            let failed = scope.spawn(|| {
+                let _stop = StopOnWorkerPanic(&pool);
+                let _lock = pool.0.lock().unwrap();
+                panic!("injected worker failure");
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let guard = wait_for_retry(guard, &pool.1, deadline);
+            assert!(guard.worker_panicked);
+            assert!(Instant::now() < deadline);
+            drop(guard);
+            assert!(failed.join().is_err());
+        });
+    }
+
+    #[test]
+    fn normal_pool_notifications_do_not_shorten_retries() {
+        let pool = test_pool();
+        thread::scope(|scope| {
+            let guard = pool.0.lock().unwrap();
+            scope.spawn(|| {
+                let _lock = pool.0.lock().unwrap();
+                pool.1.notify_all();
+            });
+            let deadline = Instant::now() + Duration::from_millis(30);
+            let guard = wait_for_retry(guard, &pool.1, deadline);
+            assert!(!guard.worker_panicked);
+            assert!(Instant::now() >= deadline);
+        });
+    }
+
+    #[test]
+    fn worker_panic_fails_the_run() {
+        let result = thread::scope(|scope| {
+            let ok = scope.spawn(|| Ok(()));
+            let failed = scope.spawn(|| panic!("injected worker failure"));
+            join_workers(vec![ok, failed])
+        });
+        let err = result.expect_err("a panicked worker must fail the run");
+        assert!(err.to_string().contains("slot 2 panicked"), "{err}");
+    }
 }

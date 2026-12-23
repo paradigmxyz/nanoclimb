@@ -2214,3 +2214,108 @@ emit(seq + 1, "run.completed", {"status":"completed","cost_usd":5.0})
 
     drop(remove_tree_force(&root));
 }
+
+#[test]
+fn parse_duration_accepts_human_and_bare_seconds() {
+    use nanoclimb::parse_duration_secs;
+    assert_eq!(parse_duration_secs("3600").unwrap(), 3600);
+    assert_eq!(parse_duration_secs("45s").unwrap(), 45);
+    assert_eq!(parse_duration_secs("30m").unwrap(), 1800);
+    assert_eq!(parse_duration_secs("12h").unwrap(), 43_200);
+    assert_eq!(parse_duration_secs("1h30m").unwrap(), 5400);
+    assert_eq!(parse_duration_secs("1d2h15s").unwrap(), 93_615);
+    assert!(parse_duration_secs("").is_err());
+    assert!(parse_duration_secs("0").is_err());
+    assert!(parse_duration_secs("0s").is_err());
+    assert!(parse_duration_secs("10w").is_err());
+    assert!(parse_duration_secs("1h30").is_err());
+}
+
+#[test]
+fn max_duration_stops_active_leg_cleanly_and_banks_checkpoint() {
+    let root = make_temp_dir("max-duration");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("solver.py"), "SCORE = 100\n").unwrap();
+    let eval_cmd = "python3 -c 'import solver; print(\"NANOCLIMB_SCORE=\" + str(solver.SCORE))'";
+
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let init = Command::new(bin)
+        .args([
+            "init",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            eval_cmd,
+            "--max",
+            "--unit",
+            "pts",
+            "Maximize solver.SCORE",
+        ])
+        .output()
+        .expect("init");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let fake_nc = root.join("fake_nc_deadline.sh");
+    fs::write(
+        &fake_nc,
+        "#!/bin/sh\n\
+         set -eu\n\
+         WORKDIR=.\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"-C\" ]; then WORKDIR=\"$2\"; shift 2; else shift; fi\n\
+         done\n\
+         cd \"$WORKDIR\"\n\
+         cat >/dev/null\n\
+         echo 'SCORE = 410' > solver.py\n\
+         nanoclimb-eval >/dev/null 2>&1\n\
+         sleep 30\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&fake_nc, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let started = std::time::Instant::now();
+    let run = Command::new(bin)
+        .args([
+            "run",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            fake_nc.to_str().unwrap(),
+            "--no-referee",
+            "--max-duration",
+            "4s",
+            "--legs",
+            "5",
+        ])
+        .output()
+        .expect("run max-duration test");
+    let elapsed = started.elapsed();
+    assert!(
+        run.status.success(),
+        "max-duration run failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        elapsed.as_secs() < 15,
+        "expected deadline stop well under 15s, took {elapsed:?}"
+    );
+
+    let st = read_status_json(&repo);
+    assert_eq!(st["incumbent_score"].as_f64(), Some(410.0));
+    let legs = st["completed_legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 1);
+    assert_eq!(legs[0]["stop_reason"].as_str(), Some("deadline_reached"));
+
+    drop(remove_tree_force(&root));
+}

@@ -208,6 +208,7 @@ pub(crate) fn run_research_loop(
     assert!(opts.workers >= 1);
 
     let worker_count = usize::try_from(opts.workers).unwrap_or(1);
+    reconcile_unbanked_checkpoints(opts, plan, state, err_out)?;
     ensure_islands_initialized(opts, plan, state, worker_count, err_out)?;
 
     let global_best_hash = hash_keep_files(&opts.state_dir.join("best"), &plan.keep).unwrap_or(0);
@@ -280,6 +281,7 @@ pub(crate) fn run_research_loop(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *state = guard.state.clone();
     }
+    reconcile_unbanked_checkpoints(opts, plan, state, err_out)?;
     write_json_atomic(&opts.state_dir.join("state.json"), state)?;
 
     if let Some(first_err) = worker_errors.into_iter().next() {
@@ -483,6 +485,9 @@ fn acquire_next_leg(
     let worker_count_u64 = u64::from(opts.workers.max(1));
 
     loop {
+        if drain_requested(opts.state_dir) {
+            return Ok(None);
+        }
         if let Some(max_legs) = opts.max_legs
             && guard.legs_launched >= max_legs
         {
@@ -1387,7 +1392,11 @@ fn execute_single_leg_turn(
     let mut session_id: Option<String> = None;
     let mut turns_executed: u32 = 0;
 
+    let drain_file = opts.state_dir.join(".nanoclimb_drain");
     let stop_reason = loop {
+        if drain_file.exists() {
+            break "drained";
+        }
         let elapsed_wall = leg_started.elapsed().as_secs();
         if elapsed_wall >= opts.leg_timeout_secs {
             break "timeout";
@@ -1427,6 +1436,7 @@ fn execute_single_leg_turn(
             pool_budget: pool_watch,
             timeout_secs: remaining_timeout_secs,
             event_log_path: Some(&log_path),
+            drain_path: Some(&drain_file),
             referee_hook: hook_opt,
         };
         let outcome = run_agent_turn(&mut req)?;
@@ -1470,6 +1480,9 @@ fn execute_single_leg_turn(
             lb.set_slot_inflight(ctx.slot_idx, hint_cost.saturating_add(total_spent).nano());
         }
 
+        if outcome.stop_reason == StopReason::Drained || drain_file.exists() {
+            break "drained";
+        }
         if outcome.stop_reason == StopReason::PlateauReset {
             break "plateau_reset";
         }
@@ -1566,6 +1579,88 @@ fn log_leg_resume(
         spent_so_far.display_cents(),
         ctx.leg_cap.display_cents(),
     ));
+}
+
+fn drain_requested(state_dir: &Path) -> bool {
+    state_dir.join(".nanoclimb_drain").exists()
+}
+
+fn reconcile_unbanked_checkpoints(
+    opts: &RunOptions<'_>,
+    plan: &Plan,
+    state: &mut RunState,
+    err_out: &mut dyn Write,
+) -> Result<()> {
+    let scratch_dir = opts.state_dir.join("scratch");
+    let Ok(entries) = fs::read_dir(&scratch_dir) else {
+        return Ok(());
+    };
+    let mut checkpoints: Vec<(u32, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let leg_num = name
+                .to_str()?
+                .strip_prefix("host-leg-")?
+                .parse::<u32>()
+                .ok()?;
+            Some((leg_num, entry.path()))
+        })
+        .collect();
+    checkpoints.sort_by_key(|(leg_num, _)| *leg_num);
+
+    let base_dir = opts.state_dir.join("base");
+    let unit = unit_pad(&plan.unit);
+    let mut promoted_any = false;
+    for (leg_num, cp_root) in checkpoints {
+        let _cp_lock = acquire_leg_checkpoint_lock(&cp_root);
+        let Some(claimed_score) = read_leg_checkpoint_score(&cp_root) else {
+            continue;
+        };
+        if !plan
+            .direction
+            .is_better(claimed_score, state.incumbent_score)
+        {
+            continue;
+        }
+        let checkpoint_dir = cp_root.join("best_candidate");
+        if !checkpoint_dir.is_dir() {
+            continue;
+        }
+        let verify_scratch = scratch_dir.join(format!("reconcile-verify-{leg_num:04}"));
+        let eval_res = evaluate_clean(
+            &base_dir,
+            &checkpoint_dir,
+            &plan.keep,
+            &plan.eval_command,
+            &verify_scratch,
+            plan.eval_timeout_secs,
+        );
+        drop(remove_tree_force(&verify_scratch));
+        let Ok(verified) = eval_res else {
+            continue;
+        };
+        if !plan
+            .direction
+            .is_better(verified.score, state.incumbent_score)
+        {
+            continue;
+        }
+        promote_new_incumbent(opts, plan, &checkpoint_dir)?;
+        state.incumbent_score = verified.score;
+        state.incumbent_leg = Some(leg_num);
+        state.pool_consecutive_stalls = 0;
+        promoted_any = true;
+        drop(writeln!(
+            err_out,
+            "nanoclimb: recovered unbanked checkpoint from leg {leg_num:02} -> NEW GLOBAL BEST {}{unit}",
+            format_score(verified.score),
+        ));
+    }
+    if promoted_any {
+        write_json_atomic(&opts.state_dir.join("state.json"), state)?;
+    }
+    Ok(())
 }
 
 fn leg_checkpoint_root(state_dir: &Path, leg_number: u32) -> PathBuf {

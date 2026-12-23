@@ -2214,3 +2214,165 @@ emit(seq + 1, "run.completed", {"status":"completed","cost_usd":5.0})
 
     drop(remove_tree_force(&root));
 }
+
+#[test]
+fn recovers_verified_unbanked_checkpoint_from_interrupted_leg_on_resume() {
+    let root = make_temp_dir("recover-checkpoint");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("solver.py"), "SCORE = 100\n").unwrap();
+    let eval_cmd = "python3 -c 'import solver; print(\"NANOCLIMB_SCORE=\" + str(solver.SCORE))'";
+
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let init = Command::new(bin)
+        .args([
+            "init",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            eval_cmd,
+            "--max",
+            "--unit",
+            "pts",
+            "Maximize solver.SCORE",
+        ])
+        .output()
+        .expect("init plan");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // Simulate an interrupted leg leaving a verified better checkpoint in scratch/host-leg-0008
+    // plus a tampered checkpoint in scratch/host-leg-0009 claiming a bogus score.
+    let state_dir = repo.join(".nanoclimb");
+    let leg8 = state_dir.join("scratch/host-leg-0008");
+    fs::create_dir_all(leg8.join("best_candidate")).unwrap();
+    fs::write(leg8.join("best_candidate/solver.py"), "SCORE = 250\n").unwrap();
+    fs::write(leg8.join("best_score.json"), "{\"score\": 250.0}\n").unwrap();
+
+    let leg9 = state_dir.join("scratch/host-leg-0009");
+    fs::create_dir_all(leg9.join("best_candidate")).unwrap();
+    fs::write(leg9.join("best_candidate/solver.py"), "SCORE = 50\n").unwrap();
+    fs::write(leg9.join("best_score.json"), "{\"score\": 999.0}\n").unwrap();
+
+    // Place a drain marker so `nanoclimb run` reconciles checkpoints and exits without spawning workers.
+    fs::write(state_dir.join(".nanoclimb_drain"), "").unwrap();
+
+    let run = Command::new(bin)
+        .args(["run", "--cd", repo.to_str().unwrap(), "--legs", "1"])
+        .output()
+        .expect("run reconcile");
+    assert!(
+        run.status.success(),
+        "reconcile run failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let st = read_status_json(&repo);
+    assert_eq!(st["incumbent_score"].as_f64(), Some(250.0));
+    assert_eq!(st["incumbent_leg"].as_u64(), Some(8));
+    assert_eq!(
+        fs::read_to_string(state_dir.join("best/solver.py")).unwrap(),
+        "SCORE = 250\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("solver.py")).unwrap(),
+        "SCORE = 250\n"
+    );
+
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn graceful_drain_file_stops_active_worker_and_banks_checkpoint() {
+    let root = make_temp_dir("graceful-drain");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("solver.py"), "SCORE = 100\n").unwrap();
+    let eval_cmd = "python3 -c 'import solver; print(\"NANOCLIMB_SCORE=\" + str(solver.SCORE))'";
+
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let init = Command::new(bin)
+        .args([
+            "init",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            eval_cmd,
+            "--max",
+            "--unit",
+            "pts",
+            "Maximize solver.SCORE",
+        ])
+        .output()
+        .expect("init plan");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let drain_path = repo.join(".nanoclimb/.nanoclimb_drain");
+    let fake_nc = root.join("fake_nc_drain.sh");
+    fs::write(
+        &fake_nc,
+        format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             WORKDIR=.\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"-C\" ]; then WORKDIR=\"$2\"; shift 2; else shift; fi\n\
+             done\n\
+             cd \"$WORKDIR\"\n\
+             cat >/dev/null\n\
+             echo 'SCORE = 320' > solver.py\n\
+             nanoclimb-eval >/dev/null 2>&1\n\
+             touch '{}'\n\
+             sleep 30\n",
+            drain_path.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&fake_nc, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let run = Command::new(bin)
+        .args([
+            "run",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            fake_nc.to_str().unwrap(),
+            "--no-referee",
+            "--legs",
+            "2",
+        ])
+        .output()
+        .expect("run drain test");
+    assert!(
+        run.status.success(),
+        "drain run failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let st = read_status_json(&repo);
+    assert_eq!(st["incumbent_score"].as_f64(), Some(320.0));
+    let legs = st["completed_legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 1);
+    assert_eq!(legs[0]["stop_reason"].as_str(), Some("drained"));
+    assert_eq!(
+        fs::read_to_string(repo.join(".nanoclimb/best/solver.py")).unwrap(),
+        "SCORE = 320\n"
+    );
+
+    drop(remove_tree_force(&root));
+}

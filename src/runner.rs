@@ -18,8 +18,8 @@ use crate::{
     cost::NanoUsd,
     error::{Error, Result},
     eval::{
-        PoolEvalLogger, SavedScore, WorkerEvalServer, WorkerEvalSpec, acquire_leg_checkpoint_lock,
-        evaluate_clean,
+        EvalCommands, GateRequest, PoolEvalLogger, SavedScore, WorkerEvalServer, WorkerEvalSpec,
+        acquire_leg_checkpoint_lock, evaluate_clean, run_cached_gate,
     },
     plan::{HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
     referee::{
@@ -317,7 +317,10 @@ fn ensure_islands_initialized(
             &base_dir,
             seed_dir,
             &plan.keep,
-            &plan.eval_command,
+            EvalCommands {
+                eval: &plan.eval_command,
+                pre_check: plan.pre_check_command.as_deref(),
+            },
             &opts.state_dir.join("scratch").join("seed-verify"),
             plan.eval_timeout_secs,
         )?;
@@ -687,7 +690,10 @@ fn verify_and_promote_inflight_candidates(
             &base_dir,
             &cand.stage_dir,
             &plan.keep,
-            &plan.eval_command,
+            EvalCommands {
+                eval: &plan.eval_command,
+                pre_check: plan.pre_check_command.as_deref(),
+            },
             &verify_scratch,
             plan.eval_timeout_secs,
         );
@@ -697,15 +703,35 @@ fn verify_and_promote_inflight_candidates(
             continue;
         };
 
+        let clears_now = {
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            plan.direction.clears_promote_margin(
+                verified.score,
+                guard.state.incumbent_score,
+                plan.promote_margin_pct,
+            )
+        };
+        if !clears_now {
+            drop(remove_tree_force(&cand.stage_dir));
+            continue;
+        }
+        if !passes_promotion_gate(opts, plan, &cand.stage_dir, cand.inflight_leg, log_lock) {
+            drop(remove_tree_force(&cand.stage_dir));
+            continue;
+        }
+
         let mut promoted_score = None;
         {
             let mut guard = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if plan
-                .direction
-                .is_better(verified.score, guard.state.incumbent_score)
-            {
+            if plan.direction.clears_promote_margin(
+                verified.score,
+                guard.state.incumbent_score,
+                plan.promote_margin_pct,
+            ) {
                 let winner_hash = hash_keep_files(&cand.stage_dir, &plan.keep).unwrap_or(0);
                 if let Err(err) = promote_new_incumbent(opts, plan, &cand.stage_dir) {
                     drop(remove_tree_force(&cand.stage_dir));
@@ -1122,7 +1148,17 @@ fn complete_assigned_leg(
         }
         let already_credited_global = guard.state.incumbent_leg == Some(assignment.leg_number)
             && (score - guard.state.incumbent_score).abs() <= 1e-9;
-        if plan.direction.is_better(score, guard.state.incumbent_score) {
+        let clears_global = plan.direction.clears_promote_margin(
+            score,
+            guard.state.incumbent_score,
+            plan.promote_margin_pct,
+        );
+        let gate_ok = if clears_global {
+            passes_promotion_gate(opts, plan, winner_dir, assignment.leg_number, log_lock)
+        } else {
+            false
+        };
+        if clears_global && gate_ok {
             promote_new_incumbent(opts, plan, winner_dir)?;
             guard.state.incumbent_score = score;
             guard.state.incumbent_leg = Some(assignment.leg_number);
@@ -1294,6 +1330,7 @@ fn stage_clean_leg<'a>(
     let spec = WorkerEvalSpec {
         keep: plan.keep.clone(),
         eval_command: plan.eval_command.clone(),
+        pre_check_command: plan.pre_check_command.clone(),
         direction: plan.direction,
         unit: plan.unit.clone(),
         timeout_secs: plan.eval_timeout_secs,
@@ -1615,7 +1652,10 @@ fn harvest_leg_candidates(
             &base_dir,
             candidate_dir,
             &plan.keep,
-            &plan.eval_command,
+            EvalCommands {
+                eval: &plan.eval_command,
+                pre_check: plan.pre_check_command.as_deref(),
+            },
             &verify_scratch,
             plan.eval_timeout_secs,
         ) else {
@@ -1641,6 +1681,45 @@ fn harvest_leg_candidates(
     }
     drop(remove_tree_force(&verify_scratch));
     best
+}
+
+fn passes_promotion_gate(
+    opts: &RunOptions<'_>,
+    plan: &Plan,
+    candidate_dir: &Path,
+    leg_number: u32,
+    log_lock: &Arc<Mutex<()>>,
+) -> bool {
+    let Some(gate_cmd) = plan
+        .gate_command
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return true;
+    };
+    let res = run_cached_gate(&GateRequest {
+        base_snapshot: &opts.state_dir.join("base"),
+        candidate_source: candidate_dir,
+        keep: &plan.keep,
+        gate_command: gate_cmd,
+        gate_cache_dir: &opts.state_dir.join("gate-cache"),
+        scratch_parent: &opts.state_dir.join("scratch").join("gate-verify"),
+        timeout_secs: plan.eval_timeout_secs,
+    });
+    match res {
+        Ok(()) => true,
+        Err(err) => {
+            let _lguard = log_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut stderr = std::io::stderr();
+            drop(writeln!(
+                stderr,
+                "nanoclimb: promotion gate rejected leg {leg_number:02} candidate: {err}"
+            ));
+            false
+        }
+    }
 }
 
 fn promote_new_incumbent(opts: &RunOptions<'_>, plan: &Plan, winner_dir: &Path) -> Result<()> {

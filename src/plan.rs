@@ -57,6 +57,25 @@ impl Direction {
             Self::Maximize => candidate > incumbent + MIN_ABSOLUTE_SCORE_DELTA,
         }
     }
+
+    pub fn clears_promote_margin(
+        self,
+        candidate: f64,
+        incumbent: f64,
+        margin_pct: Option<f64>,
+    ) -> bool {
+        if !self.is_better(candidate, incumbent) {
+            return false;
+        }
+        let Some(pct) = margin_pct.filter(|&p| p > 0.0 && p.is_finite()) else {
+            return true;
+        };
+        let delta = (incumbent.abs() * (pct / 100.0)).max(MIN_ABSOLUTE_SCORE_DELTA);
+        match self {
+            Self::Minimize => candidate < incumbent - delta,
+            Self::Maximize => candidate > incumbent + delta,
+        }
+    }
 }
 
 impl fmt::Display for Direction {
@@ -185,6 +204,12 @@ pub struct Plan {
     pub goal: String,
     pub keep: Vec<String>,
     pub eval_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_check_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promote_margin_pct: Option<f64>,
     pub direction: Direction,
     pub unit: String,
     pub baseline_score: f64,
@@ -251,6 +276,13 @@ impl Plan {
         if self.eval_timeout_secs == 0 {
             return Err(Error::PlanInvalid(
                 "eval_timeout_secs must be at least 1".to_owned(),
+            ));
+        }
+        if let Some(pct) = self.promote_margin_pct
+            && (!pct.is_finite() || pct < 0.0)
+        {
+            return Err(Error::PlanInvalid(
+                "promote_margin_pct must be a finite number >= 0".to_owned(),
             ));
         }
         self.validate_explicit_targets()

@@ -10,7 +10,7 @@ use crate::{
     agent::{AgentTurnRequest, run_agent_turn},
     cost::NanoUsd,
     error::{Error, Result},
-    eval::{evaluate_clean, set_executable},
+    eval::{EvalCommands, evaluate_clean, set_executable},
     plan::{Direction, Plan},
     referee::extract_json_object,
     workspace::{
@@ -31,6 +31,9 @@ pub(crate) struct SetupOptions<'a> {
     pub(crate) goal: Option<&'a str>,
     pub(crate) keep_override: &'a [String],
     pub(crate) eval_override: Option<&'a str>,
+    pub(crate) pre_check_override: Option<&'a str>,
+    pub(crate) gate_override: Option<&'a str>,
+    pub(crate) promote_margin_pct: Option<f64>,
     pub(crate) direction_override: Option<Direction>,
     pub(crate) unit_override: Option<&'a str>,
     pub(crate) hint_first_leg_override: Option<bool>,
@@ -157,7 +160,10 @@ fn initialize_deterministic_plan(
         base_dir,
         base_dir,
         opts.keep_override,
-        eval_command,
+        EvalCommands {
+            eval: eval_command,
+            pre_check: opts.pre_check_override,
+        },
         &scratch_dir.join("verify"),
         opts.eval_timeout_secs,
     )?;
@@ -172,6 +178,17 @@ fn initialize_deterministic_plan(
         goal,
         keep: opts.keep_override.to_vec(),
         eval_command: eval_command.to_owned(),
+        pre_check_command: opts
+            .pre_check_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        gate_command: opts
+            .gate_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        promote_margin_pct: opts.promote_margin_pct,
         direction,
         unit: opts.unit_override.unwrap_or("").trim().to_owned(),
         baseline_score: baseline.score,
@@ -230,7 +247,10 @@ fn finalize_setup_artifacts(
         base_dir,
         base_dir,
         &keep,
-        &eval_command,
+        EvalCommands {
+            eval: &eval_command,
+            pre_check: opts.pre_check_override,
+        },
         &scratch_dir.join("verify"),
         opts.eval_timeout_secs,
     )?;
@@ -249,6 +269,17 @@ fn finalize_setup_artifacts(
         },
         keep,
         eval_command,
+        pre_check_command: opts
+            .pre_check_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        gate_command: opts
+            .gate_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        promote_margin_pct: opts.promote_margin_pct,
         direction,
         unit,
         baseline_score: baseline.score,

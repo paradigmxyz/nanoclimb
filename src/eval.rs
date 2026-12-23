@@ -20,8 +20,8 @@ use crate::{
     error::{Error, Result},
     plan::{Direction, format_score},
     workspace::{
-        copy_clean_tree, make_tree_owner_writable, overlay_keep_files, remove_tree_force,
-        set_readonly_file, validate_keep_path, write_json_atomic,
+        copy_clean_tree, hash_keep_files, make_tree_owner_writable, overlay_keep_files,
+        remove_tree_force, set_readonly_file, validate_keep_path, write_json_atomic,
     },
 };
 
@@ -41,6 +41,8 @@ pub(crate) struct EvalOutcome {
 pub(crate) struct WorkerEvalSpec {
     pub(crate) keep: Vec<String>,
     pub(crate) eval_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pre_check_command: Option<String>,
     pub(crate) direction: Direction,
     pub(crate) unit: String,
     pub(crate) timeout_secs: u64,
@@ -86,11 +88,27 @@ pub struct PoolEvalEvent {
     pub pool_live_usd: NanoUsd,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvalCommands<'a> {
+    pub(crate) eval: &'a str,
+    pub(crate) pre_check: Option<&'a str>,
+}
+
+pub(crate) struct GateRequest<'a> {
+    pub(crate) base_snapshot: &'a Path,
+    pub(crate) candidate_source: &'a Path,
+    pub(crate) keep: &'a [String],
+    pub(crate) gate_command: &'a str,
+    pub(crate) gate_cache_dir: &'a Path,
+    pub(crate) scratch_parent: &'a Path,
+    pub(crate) timeout_secs: u64,
+}
+
 pub(crate) fn evaluate_clean(
     base_snapshot: &Path,
     candidate_source: &Path,
     keep: &[String],
-    eval_command: &str,
+    commands: EvalCommands<'_>,
     scratch_parent: &Path,
     timeout_secs: u64,
 ) -> Result<EvalOutcome> {
@@ -120,10 +138,113 @@ pub(crate) fn evaluate_clean(
         drop(remove_tree_force(&eval_tmp_dir));
         return Err(err);
     }
-    let run_result = run_eval_command(&verify_dir, &eval_tmp_dir, eval_command, timeout_secs);
+    let run_result = (|| -> Result<EvalOutcome> {
+        if let Some(pre_cmd) = commands.pre_check.filter(|cmd| !cmd.trim().is_empty()) {
+            run_shell_hook(
+                &verify_dir,
+                &eval_tmp_dir,
+                "pre-check",
+                pre_cmd,
+                timeout_secs,
+            )?;
+        }
+        run_eval_command(&verify_dir, &eval_tmp_dir, commands.eval, timeout_secs)
+    })();
     drop(remove_tree_force(&verify_dir));
     drop(remove_tree_force(&eval_tmp_dir));
     run_result
+}
+
+pub(crate) fn run_cached_gate(req: &GateRequest<'_>) -> Result<()> {
+    assert_ne!(req.keep.len(), 0);
+    assert!(req.timeout_secs >= 1);
+    let cand_hash = hash_keep_files(req.candidate_source, req.keep)?;
+    fs::create_dir_all(req.gate_cache_dir)
+        .map_err(|err| Error::io("create gate cache dir", req.gate_cache_dir, err))?;
+    let cache_entry = req.gate_cache_dir.join(format!("{cand_hash:016x}.pass"));
+    if cache_entry.is_file() {
+        return Ok(());
+    }
+    fs::create_dir_all(req.scratch_parent)
+        .map_err(|err| Error::io("create gate scratch parent", req.scratch_parent, err))?;
+    let seq = VERIFY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let verify_dir = req.scratch_parent.join(format!("gate-{pid}-{seq}"));
+    let gate_tmp_dir = req.scratch_parent.join(format!("gate-tmp-{pid}-{seq}"));
+    drop(remove_tree_force(&verify_dir));
+    drop(remove_tree_force(&gate_tmp_dir));
+    fs::create_dir_all(&gate_tmp_dir)
+        .map_err(|err| Error::io("create gate tmp dir", &gate_tmp_dir, err))?;
+    let stage_result = (|| -> Result<()> {
+        copy_clean_tree(req.base_snapshot, &verify_dir, None)?;
+        make_tree_owner_writable(&verify_dir);
+        overlay_keep_files(req.candidate_source, &verify_dir, req.keep)
+    })();
+    if let Err(err) = stage_result {
+        drop(remove_tree_force(&verify_dir));
+        drop(remove_tree_force(&gate_tmp_dir));
+        return Err(err);
+    }
+    let gate_res = run_shell_hook(
+        &verify_dir,
+        &gate_tmp_dir,
+        "gate",
+        req.gate_command,
+        req.timeout_secs,
+    );
+    drop(remove_tree_force(&verify_dir));
+    drop(remove_tree_force(&gate_tmp_dir));
+    gate_res?;
+    fs::write(&cache_entry, b"pass\n")
+        .map_err(|err| Error::io("write gate cache entry", &cache_entry, err))?;
+    Ok(())
+}
+
+fn run_shell_hook(
+    verify_dir: &Path,
+    eval_tmp_dir: &Path,
+    phase: &str,
+    shell_cmd: &str,
+    timeout_secs: u64,
+) -> Result<()> {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(shell_cmd)
+        .current_dir(verify_dir)
+        .env("NANOCLIMB_VERIFY", "1")
+        .env("NC_CLIMB_VERIFY", "1")
+        .env("GIT_CEILING_DIRECTORIES", verify_dir)
+        .env("TMPDIR", eval_tmp_dir)
+        .env("TMP", eval_tmp_dir)
+        .env("TEMP", eval_tmp_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_process_group(&mut command);
+    let started = Instant::now();
+    let mut child = command
+        .spawn()
+        .map_err(|err| Error::io("spawn hook shell", verify_dir, err))?;
+    let stdout_handle = spawn_pipe_reader(child.stdout.take());
+    let stderr_handle = spawn_pipe_reader(child.stderr.take());
+    let status = wait_with_deadline(&mut child, started, Duration::from_secs(timeout_secs))?;
+    let stdout = join_pipe_reader(stdout_handle);
+    let stderr = join_pipe_reader(stderr_handle);
+    let tail = tail_chars(&combine_output(&stdout, &stderr), OUTPUT_TAIL_CHARS_MAX);
+    let Some(status) = status else {
+        return Err(Error::EvalFailed {
+            code: None,
+            detail: format!("{phase} timed out after {timeout_secs}s\n{tail}"),
+        });
+    };
+    if !status.success() {
+        return Err(Error::EvalFailed {
+            code: status.code(),
+            detail: format!("{phase} failed:\n{tail}"),
+        });
+    }
+    Ok(())
 }
 
 fn run_eval_command(
@@ -415,7 +536,10 @@ fn execute_worker_eval_against_dirs(
         base_dir,
         candidate_source,
         &spec.keep,
-        &spec.eval_command,
+        EvalCommands {
+            eval: &spec.eval_command,
+            pre_check: spec.pre_check_command.as_deref(),
+        },
         &scratch_dir,
         spec.timeout_secs,
     );

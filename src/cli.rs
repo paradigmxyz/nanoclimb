@@ -28,7 +28,7 @@ const DEFAULT_SOLO_LEGS: u32 = 5;
 const DEFAULT_EVAL_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_LEG_TIMEOUT_SECS: u64 = 7_200;
 
-const BOOLEAN_FLAGS: [&str; 14] = [
+const BOOLEAN_FLAGS: [&str; 15] = [
     "help",
     "version",
     "yes",
@@ -43,6 +43,7 @@ const BOOLEAN_FLAGS: [&str; 14] = [
     "code-mode",
     "no-codesign",
     "codesign",
+    "skip-preflight",
 ];
 
 const VERSION_BANNER: &str = concat!("nanoclimb ", env!("CARGO_PKG_VERSION"));
@@ -88,6 +89,7 @@ options:
       --eval-timeout SECS          per-evaluation timeout in seconds (default: 300)
       --leg-timeout SECS           per-leg wall-clock safety limit in seconds (default: 7200)
       --no-apply                   do not copy new record submissions back into workspace
+      --skip-preflight             skip the upfront 1-turn agent/model smoke check before climbing
       --reinit                     re-initialize .nanoclimb/plan.json even if it already exists
   -y, --yes                        start optimization legs immediately after setup without prompting
   -V, --version                    print version banner
@@ -386,6 +388,7 @@ const fn init_and_auto_allowed_bools() -> &'static [&'static str] {
         "code-mode",
         "no-codesign",
         "codesign",
+        "skip-preflight",
     ]
 }
 
@@ -399,6 +402,7 @@ const fn run_allowed_bools() -> &'static [&'static str] {
         "code-mode",
         "no-codesign",
         "codesign",
+        "skip-preflight",
     ]
 }
 
@@ -641,6 +645,7 @@ fn execute_legs(
             context_window_override,
             leg_timeout_secs,
             apply_to_workspace: !parsed.flag("no-apply"),
+            preflight_enabled: !parsed.flag("skip-preflight"),
         },
         plan,
         state,

@@ -233,6 +233,98 @@ fn command_exists_on_path(name: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
 }
 
+const PREFLIGHT_TIMEOUT_SECS: u64 = 45;
+const PREFLIGHT_PROMPT: &str = "Pre-flight health check: reply with OK and nothing else.";
+
+pub(crate) fn preflight_agent_check(
+    nc_bin: &Path,
+    state_dir: &Path,
+    models: &[String],
+    extra_nc_args: &[String],
+    err_out: &mut dyn std::io::Write,
+) -> Result<()> {
+    let mut targets: Vec<Option<&str>> = Vec::new();
+    if models.is_empty() {
+        targets.push(None);
+    } else {
+        for model in models {
+            if !targets.contains(&Some(model.as_str())) {
+                targets.push(Some(model.as_str()));
+            }
+        }
+    }
+
+    let temp_root = state_dir
+        .join("scratch")
+        .join(format!("preflight-{}", std::process::id()));
+    let work_dir = temp_root.join("work");
+    let home_dir = temp_root.join("home");
+    drop(crate::workspace::remove_tree_force(&temp_root));
+    std::fs::create_dir_all(&work_dir)
+        .map_err(|err| Error::io("create preflight work dir", &work_dir, err))?;
+    let isolated_home = crate::workspace::stage_isolated_agent_home(&home_dir)?;
+
+    let res = (|| -> Result<()> {
+        for model in targets {
+            let label = model.unwrap_or("default");
+            let mut req = AgentTurnRequest {
+                nc_bin,
+                work_dir: &work_dir,
+                isolated_home: Some(&isolated_home),
+                worker_slot: None,
+                prompt: PREFLIGHT_PROMPT,
+                model,
+                thinking: None,
+                ephemeral: true,
+                resume_session_id: None,
+                extra_nc_args,
+                extra_path_dir: None,
+                prior_cost: NanoUsd::ZERO,
+                cost_cap: None,
+                pool_budget: None,
+                timeout_secs: PREFLIGHT_TIMEOUT_SECS,
+                event_log_path: None,
+                referee_hook: None,
+            };
+            let outcome = run_agent_turn(&mut req)?;
+            if outcome.stop_reason == StopReason::TimedOut {
+                return Err(Error::AgentFailed {
+                    phase: "preflight",
+                    detail: format!(
+                        "model {label:?} timed out after {PREFLIGHT_TIMEOUT_SECS}s: {}",
+                        outcome.stderr_tail
+                    ),
+                });
+            }
+            if let Some(run_err) = outcome.telemetry.run_error() {
+                return Err(Error::AgentFailed {
+                    phase: "preflight",
+                    detail: format!("model {label:?}: {run_err}"),
+                });
+            }
+            if outcome.telemetry.terminal_status() == Some("failed")
+                || outcome.exit_code.is_some_and(|code| code != 0)
+            {
+                return Err(Error::AgentFailed {
+                    phase: "preflight",
+                    detail: format!(
+                        "model {label:?} exited with {:?}: {}",
+                        outcome.exit_code, outcome.stderr_tail
+                    ),
+                });
+            }
+            drop(writeln!(
+                err_out,
+                "nanoclimb: pre-flight check passed (model={label})"
+            ));
+        }
+        Ok(())
+    })();
+
+    drop(crate::workspace::remove_tree_force(&temp_root));
+    res
+}
+
 pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<AgentTurnOutcome> {
     assert!(req.timeout_secs >= 1);
     let mut command = build_exec_command(req);

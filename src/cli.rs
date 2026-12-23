@@ -20,7 +20,7 @@ use crate::{
         unit_pad,
     },
     setup::{SetupOptions, initialize_research_plan, load_plan},
-    workspace::write_json_atomic,
+    workspace::{export_keep_patch, write_json_atomic},
 };
 
 const DEFAULT_LEG_SAFETY_USD: &str = "45";
@@ -28,13 +28,14 @@ const DEFAULT_SOLO_LEGS: u32 = 5;
 const DEFAULT_EVAL_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_LEG_TIMEOUT_SECS: u64 = 7_200;
 
-const BOOLEAN_FLAGS: [&str; 14] = [
+const BOOLEAN_FLAGS: [&str; 15] = [
     "help",
     "version",
     "yes",
     "no-apply",
     "reinit",
     "best",
+    "patch",
     "min",
     "max",
     "no-referee",
@@ -55,6 +56,7 @@ usage:
   nanoclimb init [OPTIONS] [GOAL...]    initialize .nanoclimb/plan.json (deterministic when --keep/--eval/--min|max given)
   nanoclimb run [OPTIONS]               run single-agent or multi-worker swarm legs from .nanoclimb/plan.json
   nanoclimb eval [OPTIONS]              evaluate workspace (or --best) submission in a clean copy
+  nanoclimb export --patch [OPTIONS]    print a git-applyable unified diff of best (or --leg/--island) keep files
   nanoclimb status [OPTIONS]            print JSON status of incumbent best, slots, and completed legs
 
 options:
@@ -318,6 +320,7 @@ pub fn dispatch<I: IntoIterator<Item = String>>(
         Some("init") => cmd_init(&parsed, &parsed.words[1..], out, err_out),
         Some("run") => cmd_run(&parsed, err_out),
         Some("eval") => cmd_eval(&parsed, out),
+        Some("export") => cmd_export(&parsed, out),
         Some("status") => cmd_status(&parsed, out),
         _ => cmd_auto(&parsed, &parsed.words, out, err_out),
     }
@@ -696,6 +699,63 @@ fn cmd_eval(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
     let text = serde_json::to_string_pretty(&report)
         .map_err(|err| Error::json("serialize eval report", err))?;
     writeln!(out, "{text}").map_err(|err| Error::io("write eval report", Path::new("stdout"), err))
+}
+
+fn cmd_export(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
+    parsed.allow(&["cd", "state-dir", "leg", "island", "out"], &["patch"])?;
+    if parsed.words.len() > 1 {
+        return Err(Error::Usage(
+            "`nanoclimb export` takes no positional arguments".to_owned(),
+        ));
+    }
+    if !parsed.flag("patch") {
+        return Err(Error::Usage(
+            "`nanoclimb export` currently requires `--patch`".to_owned(),
+        ));
+    }
+    let leg = parsed.parse_u32("leg")?;
+    let island = parsed.parse_u32("island")?;
+    if leg.is_some() && island.is_some() {
+        return Err(Error::Usage(
+            "cannot set both --leg and --island on `nanoclimb export`".to_owned(),
+        ));
+    }
+    let (_workspace, state_dir) = resolve_paths(parsed)?;
+    let plan = load_plan(&state_dir)?;
+    let base_dir = state_dir.join("base");
+    let candidate_dir = match (leg, island) {
+        (Some(n), None) => state_dir
+            .join("scratch")
+            .join(format!("host-leg-{n:04}"))
+            .join("best_candidate"),
+        (None, Some(n)) => state_dir
+            .join("islands")
+            .join(format!("island-{n:02}"))
+            .join("best"),
+        (None, None) => state_dir.join("best"),
+        (Some(_), Some(_)) => unreachable!(),
+    };
+    if !candidate_dir.is_dir() {
+        return Err(Error::Usage(format!(
+            "export source directory does not exist: {}",
+            candidate_dir.display()
+        )));
+    }
+    let patch = export_keep_patch(&base_dir, &candidate_dir, &plan.keep)?;
+    if let Some(out_path) = parsed.one("out")? {
+        let dest = PathBuf::from(out_path);
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|err| Error::io("create patch output dir", parent, err))?;
+        }
+        fs::write(&dest, patch.as_bytes())
+            .map_err(|err| Error::io("write exported patch", &dest, err))?;
+        return Ok(());
+    }
+    write!(out, "{patch}")
+        .map_err(|err| Error::io("write exported patch", Path::new("stdout"), err))
 }
 
 fn cmd_status(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
